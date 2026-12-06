@@ -114,7 +114,7 @@ describe("check-workflows CLI", () => {
       assert.equal(result.stdout, "");
     });
 
-    it("exits 1 for a whitespace-padded bot login and keeps the report on one line", () => {
+    it("exits 1 for a multi-line bot login value and keeps the report on one line per violation", () => {
       const result = withLogin("my-app[bot]\nextra");
       assert.equal(result.status, 1, result.stdout);
       assert.equal(result.stderr.trim().split("\n").length, 2);

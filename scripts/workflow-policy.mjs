@@ -9,8 +9,10 @@
 //   { file, rule, message }
 // and throws (fail fast) when its input cannot be interpreted at all, so an
 // unparseable workflow can never read as "no violations". That includes a
-// workflow whose `on` cannot be read (missing, empty, or holding a list entry
-// that is not a non-empty string): the error names the file.
+// workflow whose `on` cannot be read: missing, null, a number or a boolean; an
+// empty or whitespace-only string; `[]` or `{}`; a list holding any entry that
+// is not a non-empty string; or a `<<` merge key whose value is not a mapping
+// or a list of mappings. The error names the file.
 //
 // Scope: every .yml/.yaml file directly in .github/workflows (extension in any
 // case) and every composite action file (named action.yml or action.yaml, in
@@ -96,11 +98,15 @@ export const RELEASE_BOT_LOGIN_VARIABLE = "RELEASE_BOT_LOGIN";
 export const RELEASE_BOT_LOGIN_PATTERN = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\[bot\]$/;
 
 // Triggers denied by default. Selection criterion: the event runs in the base
-// repository's default-branch context, with its secrets and a write-capable
-// token, AND is triggerable by, or carries free text authored by, an actor
-// without write access (a fork contributor, an issue or comment author, a
-// repository_dispatch client_payload sender, a wiki editor, any GitHub user for
-// fork and watch). A workflow using one is denied unless its file base name is
+// repository's default-branch context with its secrets and a write-capable
+// token, or its payload is free text from actors without write access (a fork
+// contributor, an issue or comment author, a wiki editor, any GitHub user for
+// fork and watch). Three are denied DEFENSIVELY rather than because they
+// strictly meet it: pull_request_review and pull_request_review_comment (for a
+// fork PR they run read-only without secrets, like pull_request, but their
+// payload is free text and a same-repository run has secrets), and
+// repository_dispatch (it needs write access to send, but carries a free-text
+// client_payload). A workflow using one is denied unless its file base name is
 // in the allowlist below.
 // Deliberately NOT denied: pull_request (fork-safe: no secrets, read-only
 // token); push, create, delete, release, workflow_dispatch, workflow_call,
@@ -511,14 +517,12 @@ function checkOnMergeKey(file, doc) {
   return [violation(file, "on-merge-key", `workflow ${file} uses a YAML merge key "${MERGE_KEY}" in "on", which can hide triggers behind an alias; spell the triggers out (no merge keys in "on")`)];
 }
 
-// Deny-by-default: these triggers run in the base repository's default-branch
-// context with its secrets and a write-capable token, and can be triggered by
-// (or carry text from) actors without write access. Only a workflow file base
-// name the owner put in the allowlist may use one.
+// Deny-by-default (see PRIVILEGED_TRIGGERS for the criterion): only a workflow
+// file base name the owner put in the allowlist may use one.
 function checkPrivilegedTriggers(file, doc, privilegedAllowlist) {
   if (privilegedAllowlist.includes(path.basename(file))) return [];
   return privilegedTriggersIn(file, doc.on).map((trigger) =>
-    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which runs in the base repository's default-branch context with its secrets and a write-capable token and can be triggered by actors without write access; use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
+    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which can run in the base repository's default-branch context with its secrets and a write-capable token, or carries free text from actors without write access; use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
   );
 }
 

@@ -1060,6 +1060,27 @@ describe("checkRepository: the required jobs inside each required workflow", () 
   }
 });
 
+describe("documentation matches the policy", () => {
+  for (const doc of ["README.md", "CONTRIBUTING.md", "SECURITY.md"]) {
+    it(`${doc} names every denied privileged trigger`, () => {
+      const text = real(doc);
+      const missing = EXPECTED_PRIVILEGED_TRIGGERS.filter((trigger) => !text.includes(trigger));
+      assert.deepEqual(missing, []);
+    });
+  }
+
+  it("SECURITY.md no longer describes the deny set as only pull_request_target and workflow_run", () => {
+    assert.ok(!/no `pull_request_target` or `workflow_run` trigger/.test(real("SECURITY.md")));
+  });
+
+  it("the ci.yml comment above version-immutability states the real consequence of a human login in RELEASE_BOT_LOGIN", () => {
+    // YAML comment lines are re-joined so the sentence can wrap.
+    const text = real(".github/workflows/ci.yml").replace(/\n\s*#\s*/g, " ");
+    assert.ok(!text.includes("can never be set there"), "stale wording");
+    assert.ok(text.includes("a human login set there is reported as a release-bot-login violation by the workflow-policy job"));
+  });
+});
+
 describe("checkReleaseBotLogin", () => {
   it("accepts an unset variable, in every form GitHub or Node hands it over (fail-closed: nobody is exempt)", () => {
     for (const value of [undefined, null, ""]) assert.deepEqual(checkReleaseBotLogin(value), [], String(value));
@@ -1092,6 +1113,7 @@ describe("checkReleaseBotLogin", () => {
     "x@y[bot]",
     " ",
     42,
+    ["my-app[bot]"],
   ]) {
     it(`rejects ${JSON.stringify(value)}`, () => {
       const violations = checkReleaseBotLogin(value);

@@ -53,9 +53,10 @@ export const EXPECTED_GOVERNANCE_FILES = [
 ];
 
 // The triggers that run in the base repository's default-branch context with
-// its secrets and a write-capable token while being triggerable by (or carrying
-// text from) an actor without write access, and the workflow file base names
-// the owner approved for them (none today; growing it is a reviewed,
+// its secrets and a write-capable token, or whose payload is free text from
+// actors without write access (pull_request_review, pull_request_review_comment
+// and repository_dispatch are denied defensively), and the workflow file base
+// names the owner approved for them (none today; growing it is a reviewed,
 // owner-approved change, like the gitleaks baseline).
 export const EXPECTED_PRIVILEGED_TRIGGERS = [
   "pull_request_target",

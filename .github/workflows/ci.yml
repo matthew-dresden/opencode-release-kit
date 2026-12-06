@@ -117,8 +117,9 @@ jobs:
     # The identity comes from the RELEASE_BOT_LOGIN repo variable and the gate
     # is fail-closed: when the variable is unset, the exemption matches
     # nobody and the check runs on every PR. The workflow-policy job validates
-    # the value (unset, or a GitHub App bot login ending in "[bot]"), so a
-    # human login can never be set there to exempt that human.
+    # the value (unset, or a GitHub App bot login ending in "[bot]"): a human
+    # login set there is reported as a release-bot-login violation by the
+    # workflow-policy job.
     if: github.event.pull_request.user.login != vars.RELEASE_BOT_LOGIN
     runs-on: ubuntu-latest
     timeout-minutes: 10
