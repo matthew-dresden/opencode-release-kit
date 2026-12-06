@@ -58,6 +58,10 @@ export const EXPECTED_PRIVILEGED_TRIGGERS = [
 ];
 export const EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST = [];
 
+// The directories (relative to the repository root) searched, recursively, for
+// composite action files named action.yml or action.yaml in any case.
+export const EXPECTED_ACTION_SEARCH_ROOTS = ["actions", ".github"];
+
 // The string the policy forbids in any file, assembled at runtime so this
 // repository never contains it literally.
 export const INLINE_ALLOW_MARKER = ["gitleaks", "allow"].join(":");

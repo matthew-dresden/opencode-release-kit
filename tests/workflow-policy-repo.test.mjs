@@ -7,6 +7,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 
 import {
+  ACTION_SEARCH_ROOTS,
   CODEOWNERS_CRITICAL_PATHS,
   GOVERNANCE_FILES,
   PRIVILEGED_TRIGGERS,
@@ -23,6 +24,7 @@ import {
   listWorkflowFiles,
 } from "../scripts/workflow-policy.mjs";
 import {
+  EXPECTED_ACTION_SEARCH_ROOTS,
   EXPECTED_GOVERNANCE_FILES,
   EXPECTED_PRIVILEGED_TRIGGERS,
   EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST,
@@ -60,6 +62,10 @@ describe("the policy's own lists, against independently hard-coded expectations"
 
   it("CODEOWNERS_CRITICAL_PATHS", () => {
     assert.deepEqual([...CODEOWNERS_CRITICAL_PATHS].sort(), [".github", "actions", "infra"]);
+  });
+
+  it("ACTION_SEARCH_ROOTS", () => {
+    assert.deepEqual([...ACTION_SEARCH_ROOTS], EXPECTED_ACTION_SEARCH_ROOTS);
   });
 
   it("PRIVILEGED_TRIGGERS", () => {
@@ -320,6 +326,107 @@ describe("checkRepository: composite actions", () => {
     writeRepoFile(dir, "actions/a/action.yml", "x");
     writeRepoFile(dir, "actions/m/other.yml", "x");
     assert.deepEqual(listActionFiles(dir), ["actions/a/action.yml", "actions/z/action.yml"]);
+  });
+});
+
+describe("checkRepository: composite actions under .github and case-insensitive names", () => {
+  const badAction = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
+  const goodAction = compositeAction(joinSteps(runScript("echo hi")));
+  const located = (violations) => violations.map((v) => `${v.file}:${v.rule}`);
+
+  for (const rel of [
+    ".github/actions/x/action.yml",
+    ".github/actions/x/action.yaml",
+    ".github/actions/x/ACTION.YML",
+    ".github/actions/x/Action.Yaml",
+    ".github/a/b/c/d/action.yml",
+    ".github/workflows/sub/action.yml",
+    "actions/x/ACTION.YML",
+    "actions/x/Action.Yaml",
+  ]) {
+    it(`reports a bad composite action at ${rel} under its relative path`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, rel, badAction);
+      assert.deepEqual(located(checkRepository(dir)), [`${rel}:missing-shell`]);
+    });
+
+    it(`accepts a good composite action at ${rel}`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, rel, goodAction);
+      assert.deepEqual(checkRepository(dir), []);
+    });
+  }
+
+  it("finds actions under both roots, in sorted order, without duplicates", () => {
+    const dir = makeTempDir("actions-both-roots");
+    for (const rel of ["actions/z/action.yml", ".github/actions/m/action.yaml", "actions/a/ACTION.YML", ".github/workflows/sub/action.yml"]) {
+      writeRepoFile(dir, rel, "x");
+    }
+    assert.deepEqual(listActionFiles(dir), [
+      ".github/actions/m/action.yaml",
+      ".github/workflows/sub/action.yml",
+      "actions/a/ACTION.YML",
+      "actions/z/action.yml",
+    ]);
+  });
+
+  it("works with only .github present", () => {
+    const dir = makeTempDir("actions-only-github");
+    writeRepoFile(dir, ".github/actions/x/action.yml", "x");
+    assert.deepEqual(listActionFiles(dir), [".github/actions/x/action.yml"]);
+  });
+
+  it("works with only actions present", () => {
+    const dir = makeTempDir("actions-only-actions");
+    writeRepoFile(dir, "actions/x/action.yml", "x");
+    assert.deepEqual(listActionFiles(dir), ["actions/x/action.yml"]);
+  });
+
+  it("finds an action sitting directly in a search root", () => {
+    const dir = makeTempDir("actions-at-root");
+    writeRepoFile(dir, ".github/action.yml", "x");
+    assert.deepEqual(listActionFiles(dir), [".github/action.yml"]);
+  });
+
+  it("ignores look-alikes under .github", () => {
+    const dir = makeTempDir("github-lookalike");
+    for (const rel of [
+      ".github/actions/x/notaction.yml",
+      ".github/actions/x/action.yml.bak",
+      ".github/actions/x/my-action.yaml",
+      ".github/actions/x/action.json",
+      ".github/notaction.yml",
+      ".github/actions/x/ACTION.YML.bak",
+    ]) {
+      writeRepoFile(dir, rel, "x");
+    }
+    assert.deepEqual(listActionFiles(dir), []);
+  });
+
+  it("skips a non-composite action file under .github", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".github/actions/js/action.yml", "name: js\ndescription: d\nruns:\n  using: node20\n  main: index.js\n");
+    assert.deepEqual(checkRepository(dir), []);
+  });
+
+  it("throws, naming the file, on an unparseable action under .github", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".github/actions/broken/action.yml", "runs: [unclosed\n");
+    assert.throws(() => checkRepository(dir), /\.github\/actions\/broken\/action\.yml/);
+  });
+
+  it("reports a bad step in an uppercase-named workflow and lists it", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".github/workflows/RELEASE.YML", workflow({ runStep: "- name: bad\n        run: echo hi" }));
+    writeRepoFile(dir, ".github/workflows/Deploy.Yaml", workflow());
+    assert.deepEqual(located(checkRepository(dir)), ["RELEASE.YML:missing-shell"]);
+    assert.deepEqual(listWorkflowFiles(dir), ["Deploy.Yaml", "RELEASE.YML", "actionlint.yml", "ci.yml", "codeql.yml", "security.yml"]);
+  });
+
+  it("does not list names that merely contain a workflow extension", () => {
+    const dir = scratchRepo();
+    for (const name of ["x.yml.bak", "yml", "yaml", "x.YML.bak", "ci.ymll"]) writeRepoFile(dir, `.github/workflows/${name}`, "x");
+    assert.deepEqual(listWorkflowFiles(dir), ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml"]);
   });
 });
 

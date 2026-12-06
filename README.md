@@ -28,7 +28,7 @@ This repository currently ships the **foundation only**: governance files, the r
 | `ci/` | present | python 3 stdlib modules: PR-title validation, version immutability |
 | `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (full-history baselined scan) |
 | `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows |
-| `actions/` | **planned** | composite actions (does not exist yet; the policy already covers `actions/**/action.yml` once it does) |
+| `actions/` | **planned** | composite actions (does not exist yet; the policy already scans any `action.yml`/`action.yaml` under `actions/` and `.github/` once it exists) |
 | `infra/` | **planned** | CloudFormation templates (does not exist yet) |
 
 ## Using the kit from another repository
@@ -77,7 +77,7 @@ Every pull request runs these checks (check names as emitted):
 
 ### What the workflow policy enforces
 
-`scripts/workflow-policy.mjs` checks every file in `.github/workflows/` (and every composite `actions/**/action.yml`, once present). A violation fails `npm run check:workflows` and the `workflow-policy` job.
+`scripts/workflow-policy.mjs` checks every `.yml`/`.yaml` file in `.github/workflows/` (the extension matches in any case, so `CI.YML` counts) and every composite action file: any file named `action.yml` or `action.yaml` (the name matches in any case) found recursively under `actions/` and under `.github/` (so `.github/actions/**` and anything below `.github/workflows/` too). The policy does not case-fold directory names, and an absent `actions/` or `.github/` is fine. A composite action that cannot be parsed makes the policy throw, naming the file. A violation fails `npm run check:workflows` and the `workflow-policy` job.
 
 Workflows and composite actions (step rules):
 

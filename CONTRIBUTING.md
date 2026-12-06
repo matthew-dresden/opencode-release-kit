@@ -23,7 +23,7 @@ This repository holds shared release and merge-gate automation that other reposi
 
 The complete list, with the exact behavior, is in the README section "What the workflow policy enforces". In short.
 
-Workflows **and** composite actions (`actions/**/action.yml`) get the step rules:
+Workflows **and** composite actions get the step rules. A workflow is any `.yml`/`.yaml` file in `.github/workflows/`; a composite action is any file named `action.yml` or `action.yaml` anywhere under `actions/` or `.github/` (for example `.github/actions/<name>/action.yml`). Both extensions and the action file name match in any case (`CI.YML`, `ACTION.YML`); the policy does not case-fold directory names:
 
 - every `uses:` pinned to a full 40-hex commit SHA with a trailing `# vX.Y.Z` comment on the same line (resolve a tag with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` and dereference annotated tags),
 - `shell: bash` on every `run:` step,

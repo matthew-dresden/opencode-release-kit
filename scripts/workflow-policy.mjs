@@ -12,11 +12,13 @@
 // workflow whose `on` cannot be read (missing, empty, or holding a list entry
 // that is not a non-empty string): the error names the file.
 //
-// Scope: every .github/workflows/*.y(a)ml file and every composite action
-// (actions/**/action.y(a)ml) gets the step rules (pins, shell, injection,
-// checkout credentials, curl hardening); workflows additionally get the
-// job-level rules (permissions, runners, secrets, privileged triggers, merge
-// keys in `on`).
+// Scope: every .yml/.yaml file directly in .github/workflows (extension in any
+// case) and every composite action file (named action.yml or action.yaml, in
+// any case, anywhere under actions/ or .github/, so .github/actions/** and
+// anything below .github/workflows/ too) gets the step rules (pins, shell,
+// injection, checkout credentials, curl hardening); workflows additionally get
+// the job-level rules (permissions, runners, secrets, privileged triggers,
+// merge keys in `on`).
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
@@ -97,6 +99,12 @@ const GITLEAKS_CONFIG_FILE = ".gitleaks.toml";
 const GITLEAKS_IGNORE_FILE = ".gitleaksignore";
 // Assembled at runtime so this file never contains the marker itself.
 const INLINE_ALLOW_MARKER = ["gitleaks", "allow"].join(":");
+
+// The directories (relative to the repository root) searched, recursively, for
+// composite action files.
+export const ACTION_SEARCH_ROOTS = ["actions", ".github"];
+const WORKFLOW_FILE = /\.ya?ml$/i;
+const ACTION_FILE = /(?:^|\/)action\.ya?ml$/i;
 const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
 
 // owner/repo[/path]@<40 lowercase hex>
@@ -640,20 +648,25 @@ function walkFiles(root, relDir = "") {
   return files;
 }
 
-// Workflow file names under <root>/.github/workflows, sorted.
+// Workflow file names under <root>/.github/workflows (.yml or .yaml in any
+// case), sorted.
 export function listWorkflowFiles(root) {
   const dir = path.join(root, ".github", "workflows");
   if (!existsSync(dir)) throw new Error(`${dir}: workflows directory is missing`);
   return readdirSync(dir)
-    .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+    .filter((name) => WORKFLOW_FILE.test(name))
     .sort();
 }
 
-// Relative paths of composite action files under <root>/actions; an absent
-// directory means the repository ships no actions (yet).
+// Relative paths (forward slashes, sorted, unique) of every composite action
+// file, named action.yml or action.yaml in any case, found recursively under
+// each of ACTION_SEARCH_ROOTS (<root>/actions and <root>/.github). An absent
+// search root contributes nothing: the repository ships no actions there.
 export function listActionFiles(root) {
-  if (!existsSync(path.join(root, "actions"))) return [];
-  return walkFiles(root, "actions").filter((rel) => /(?:^|\/)action\.ya?ml$/.test(rel));
+  const found = ACTION_SEARCH_ROOTS.filter((dir) => existsSync(path.join(root, dir))).flatMap((dir) =>
+    walkFiles(root, dir).filter((rel) => ACTION_FILE.test(rel)),
+  );
+  return [...new Set(found)].sort();
 }
 
 function readIfPresent(root, relPath) {
