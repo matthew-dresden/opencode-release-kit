@@ -806,16 +806,22 @@ describe("checkCodeowners", () => {
       assert.equal(lines.length, critical.length - 1, "exactly one fixture line is removed");
       const violations = checkCodeowners(owners("* @a", ...lines));
       assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
-      assert.ok(violations[0].message.includes(`"${missing}"`), violations[0].message);
+      assert.ok(violations[0].message.includes(`"${missing}"`) && violations[0].message.includes("with an explicit line"), violations[0].message);
     });
   }
 
-  it("the real CODEOWNERS pins the gate scripts with explicit lines after the * rule, owned by the maintainer", () => {
-    const lines = real(".github/CODEOWNERS").split("\n");
-    const star = lines.indexOf("* @matthew-dresden");
+  it("the real CODEOWNERS pins the gate scripts with explicit lines after the * rule, owned by the same owner as the * rule", () => {
+    // checkCodeowners on the real file (above) already proves every pin exists and owns its path; it does not
+    // check the order of the lines, which this test pins: the gate lines sit below "*" (last match wins).
+    const lines = real(".github/CODEOWNERS").split("\n").map((line) => line.trim().split(/\s+/));
+    const star = lines.findIndex(([pattern]) => pattern === "*");
     assert.notEqual(star, -1, "the * rule is present");
-    for (const gate of ["/scripts/workflow-policy.mjs @matthew-dresden", "/scripts/check-workflows.mjs @matthew-dresden"]) {
-      assert.ok(lines.indexOf(gate) > star, `${gate} must come after the * rule (CODEOWNERS is last-match-wins)`);
+    const [, ...starOwners] = lines[star];
+    assert.ok(starOwners.length > 0, "the * rule has an owner");
+    for (const gate of EXPECTED_CODEOWNERS_CRITICAL_FILES) {
+      const index = lines.findIndex(([pattern]) => pattern === `/${gate}`);
+      assert.ok(index > star, `/${gate} must come after the * rule (CODEOWNERS is last-match-wins)`);
+      assert.deepEqual(lines[index].slice(1), starOwners, `/${gate} keeps the owner of the * rule`);
     }
   });
 
@@ -837,7 +843,7 @@ describe("checkCodeowners", () => {
       const lines = critical.filter((l) => !l.startsWith(path_));
       const violations = checkCodeowners(owners("* @a", ...lines, line));
       assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
-      assert.ok(violations[0].message.includes(`"${path_}"`));
+      assert.ok(violations[0].message.includes(`"${path_}"`) && violations[0].message.includes("with an explicit line"), violations[0].message);
     });
   }
 
@@ -1254,23 +1260,25 @@ describe("checkRepository: the required jobs inside each required workflow", () 
 });
 
 describe("documentation matches the policy", () => {
+  const backticked = (trigger) => `\`${trigger}\``;
+
   for (const doc of ["README.md", "CONTRIBUTING.md", "SECURITY.md"]) {
-    it(`${doc} names every denied privileged trigger`, () => {
+    it(`${doc} names every denied privileged trigger as a backticked token`, () => {
       const text = real(doc);
-      const missing = EXPECTED_PRIVILEGED_TRIGGERS.filter((trigger) => !text.includes(trigger));
-      assert.deepEqual(missing, []);
+      assert.deepEqual(EXPECTED_PRIVILEGED_TRIGGERS.filter((trigger) => !text.includes(backticked(trigger))), []);
     });
   }
 
-  it("SECURITY.md no longer describes the deny set as only pull_request_target and workflow_run", () => {
-    assert.ok(!/no `pull_request_target` or `workflow_run` trigger/.test(real("SECURITY.md")));
+  it("SECURITY.md states the number of denied privileged triggers, and it equals the deny set", () => {
+    const stated = /none of the (\d+) privileged-context triggers/.exec(real("SECURITY.md"));
+    assert.ok(stated, "SECURITY.md states the count as 'none of the N privileged-context triggers'");
+    assert.equal(Number(stated[1]), EXPECTED_PRIVILEGED_TRIGGERS.length);
   });
 
-  it("the ci.yml comment above version-immutability states the real consequence of a human login in RELEASE_BOT_LOGIN", () => {
-    // YAML comment lines are re-joined so the sentence can wrap.
-    const text = real(".github/workflows/ci.yml").replace(/\n\s*#\s*/g, " ");
-    assert.ok(!text.includes("can never be set there"), "stale wording");
-    assert.ok(text.includes("a human login set there is reported as a release-bot-login violation by the workflow-policy job"));
+  it("the ci.yml comment above version-immutability names the release-bot-login rule and the workflow-policy job", () => {
+    const comment = parseDocument(real(".github/workflows/ci.yml")).getIn(["jobs", "version-immutability"], true).commentBefore;
+    assert.equal(typeof comment, "string", "the version-immutability job carries a comment");
+    for (const token of ["RELEASE_BOT_LOGIN", "release-bot-login", "workflow-policy"]) assert.ok(comment.includes(token), `the comment names ${token}`);
   });
 });
 
