@@ -10,6 +10,7 @@ import { parseDocument } from "yaml";
 
 import {
   ACTION_SEARCH_ROOTS,
+  CODEOWNERS_CRITICAL_FILES,
   CODEOWNERS_CRITICAL_PATHS,
   GOVERNANCE_FILES,
   PRIVILEGED_TRIGGERS,
@@ -30,6 +31,7 @@ import {
 } from "../scripts/workflow-policy.mjs";
 import {
   EXPECTED_ACTION_SEARCH_ROOTS,
+  EXPECTED_CODEOWNERS_CRITICAL_FILES,
   EXPECTED_CODEOWNERS_CRITICAL_PATHS,
   EXPECTED_GOVERNANCE_FILES,
   EXPECTED_PRIVILEGED_TRIGGERS,
@@ -77,6 +79,10 @@ describe("the policy's own lists, against independently hard-coded expectations"
 
   it("CODEOWNERS_CRITICAL_PATHS", () => {
     assert.deepEqual([...CODEOWNERS_CRITICAL_PATHS].sort(), EXPECTED_CODEOWNERS_CRITICAL_PATHS);
+  });
+
+  it("CODEOWNERS_CRITICAL_FILES", () => {
+    assert.deepEqual([...CODEOWNERS_CRITICAL_FILES].sort(), EXPECTED_CODEOWNERS_CRITICAL_FILES);
   });
 
   it("ACTION_SEARCH_ROOTS", () => {
@@ -520,6 +526,7 @@ describe("checkDependabot", () => {
 describe("checkCodeowners", () => {
   const owners = (...lines) => `${lines.join("\n")}\n`;
   const critical = [".github/** @a", "infra/** @a", "actions/** @a", "scripts/workflow-policy.mjs @a", "scripts/check-workflows.mjs @a"];
+  const everyCritical = [...EXPECTED_CODEOWNERS_CRITICAL_PATHS, ...EXPECTED_CODEOWNERS_CRITICAL_FILES];
 
   it("accepts the real CODEOWNERS", () => {
     assert.deepEqual(checkCodeowners(real(".github/CODEOWNERS")), []);
@@ -591,7 +598,7 @@ describe("checkCodeowners", () => {
     assert.deepEqual(rules(checkCodeowners(owners("*.js @a", ...critical))), ["codeowners-default"]);
   });
 
-  for (const missing of EXPECTED_CODEOWNERS_CRITICAL_PATHS) {
+  for (const missing of everyCritical) {
     it(`reports a missing explicit ${missing} line`, () => {
       const lines = critical.filter((line) => !line.startsWith(missing));
       assert.equal(lines.length, critical.length - 1, "exactly one fixture line is removed");
@@ -632,8 +639,78 @@ describe("checkCodeowners", () => {
     });
   }
 
+  const withoutLine = (target) => critical.filter((line) => !line.startsWith(target));
+
+  for (const file of EXPECTED_CODEOWNERS_CRITICAL_FILES) {
+    for (const form of [`/${file}/`, `/${file}/**`, `${file}/`, `${file}/**`]) {
+      it(`does not accept the directory form ${form} for the file ${file}`, () => {
+        const violations = checkCodeowners(owners("* @a", ...withoutLine(file), `${form} @a`));
+        assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
+        assert.ok(violations[0].message.includes(`"${file}"`), violations[0].message);
+      });
+    }
+
+    it(`accepts the exact path ${file} with and without the leading slash`, () => {
+      for (const form of [file, `/${file}`]) {
+        assert.deepEqual(checkCodeowners(owners("* @a", ...withoutLine(file), `${form} @a`)), [], form);
+      }
+    });
+  }
+
+  describe("last match wins: a later line must not strip the owner of a critical path", () => {
+    const overridden = (violations, target) => violations.filter((v) => v.message.includes("overrides ownership of") && v.message.includes(`"${target}"`));
+
+    for (const line of ["/scripts/", "/scripts", "scripts/**", "/scripts/**", "/scripts/ nobody", "*"]) {
+      it(`reports the gate files when the ownerless line ${JSON.stringify(line)} comes after them`, () => {
+        const violations = checkCodeowners(owners("* @a", ...critical, line));
+        for (const file of EXPECTED_CODEOWNERS_CRITICAL_FILES) assert.equal(overridden(violations, file).length, 1, JSON.stringify(violations));
+        assert.ok(rules(violations).every((rule) => rule === "codeowners-critical-path"), JSON.stringify(violations));
+        assert.ok(violations.every((v) => v.file === ".github/CODEOWNERS"));
+      });
+    }
+
+    for (const line of ["/.github/", "/.github", ".github/**", "/.github/** nobody"]) {
+      it(`reports .github (only) when the ownerless line ${JSON.stringify(line)} comes after it`, () => {
+        const violations = checkCodeowners(owners("* @a", ...critical, line));
+        assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
+        assert.equal(overridden(violations, ".github").length, 1, JSON.stringify(violations));
+      });
+    }
+
+    it("reports the exact gate file path when an ownerless exact line comes after its owned line", () => {
+      const violations = checkCodeowners(owners("* @a", ...critical, "/scripts/workflow-policy.mjs"));
+      assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
+      assert.equal(overridden(violations, "scripts/workflow-policy.mjs").length, 1, JSON.stringify(violations));
+    });
+
+    it("reports every critical path when an ownerless * line comes after the others (the owned * above it still counts as the default)", () => {
+      const violations = checkCodeowners(owners("* @a", ...critical, "*"));
+      assert.deepEqual(rules(violations), everyCritical.map(() => "codeowners-critical-path"));
+      for (const target of everyCritical) assert.equal(overridden(violations, target).length, 1, target);
+    });
+
+    it("still requires an owned * rule when the only * line is ownerless", () => {
+      assert.deepEqual(rules(checkCodeowners(owners(...critical, "*"))), ["codeowners-default", ...everyCritical.map(() => "codeowners-critical-path")]);
+    });
+
+    for (const [name, lines] of [
+      ["the owned * rule last", [...critical, "* @a"]],
+      ["the owned * rule in the middle", [critical[0], "* @a", ...critical.slice(1)]],
+      ["a later owned line with another owner", ["* @a", ...critical, "/scripts/ @b"]],
+      ["an ownerless line for a path that is not critical", ["* @a", ...critical, "/docs/", "/scripts/security/", "/scripts/other.mjs"]],
+      ["an ownerless line before the critical lines", ["* @a", "/scripts/", "/.github/", ...critical]],
+      ["a glob form that is not evaluated (*.mjs) after them", ["* @a", ...critical, "*.mjs"]],
+      ["an ownerless comment-only line after them", ["* @a", ...critical, "# /scripts/"]],
+      ["an ownerless line for a longer name sharing the prefix", ["* @a", ...critical, "/scripts-extra/", ".github-extra"]],
+    ]) {
+      it(`accepts ${name}`, () => {
+        assert.deepEqual(checkCodeowners(owners(...lines)), []);
+      });
+    }
+  });
+
   it("reports every missing critical path", () => {
-    assert.deepEqual(rules(checkCodeowners(owners("* @a"))), EXPECTED_CODEOWNERS_CRITICAL_PATHS.map(() => "codeowners-critical-path"));
+    assert.deepEqual(rules(checkCodeowners(owners("* @a"))), everyCritical.map(() => "codeowners-critical-path"));
   });
 
   const failClosed = [

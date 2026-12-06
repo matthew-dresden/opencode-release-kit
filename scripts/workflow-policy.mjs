@@ -73,9 +73,14 @@ export const GOVERNANCE_FILES = [
 // Dependabot ecosystems that must be covered for the root directory.
 export const REQUIRED_DEPENDABOT_ECOSYSTEMS = ["github-actions", "npm"];
 
-// Paths CODEOWNERS must name explicitly (beyond the `*` default).
-// The gate itself (the policy and its CLI) is pinned by exact path.
-export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions", "scripts/workflow-policy.mjs", "scripts/check-workflows.mjs"];
+// What CODEOWNERS must name explicitly (beyond the `*` default), each with at
+// least one owner on the line that is last-match-wins effective for it.
+// Directories: accepted as `dir`, `/dir`, `dir/` and `dir/**`.
+export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions"];
+// The gate itself (the policy and its CLI): accepted ONLY as the exact path,
+// with or without the leading `/`; `/file/` and `/file/**` are directory forms
+// that GitHub never applies to a file.
+export const CODEOWNERS_CRITICAL_FILES = ["scripts/workflow-policy.mjs", "scripts/check-workflows.mjs"];
 
 // The repository variable naming the release bot, whose pull requests are
 // exempt from the version-immutability job in ci.yml. Unset means nobody is
@@ -668,13 +673,37 @@ export function checkReleaseBotLogin(value, file = RELEASE_BOT_LOGIN_VARIABLE) {
   ];
 }
 
+// A CODEOWNERS pattern without its leading `/` and its trailing `/**` or `/`.
 function normalizeOwnedPath(pattern) {
   return pattern.replace(/^\//, "").replace(/(?:\/\*\*|\/)$/, "");
 }
 
-// CODEOWNERS must own `*` and name the critical paths explicitly. A pattern
-// covers a directory only in the forms `dir`, `dir/` and `dir/**`; `dir/*`
-// owns only the files directly inside it, not nested ones.
+// The restricted matcher used for last-match-wins: `*` matches everything;
+// any other pattern matches a target equal to its normalized form or below it
+// as a directory. Other glob forms (`*.mjs`, `**/x`, `dir/*`) are NOT evaluated.
+function codeownersPatternMatches(pattern, target) {
+  if (pattern === "*") return true;
+  const base = normalizeOwnedPath(pattern);
+  return base === target || target.startsWith(`${base}/`);
+}
+
+// CODEOWNERS is last-match-wins. For every critical directory and file: an
+// explicit owned line in an accepted form must exist, and the LAST rule that
+// matches the target (restricted matcher above) must carry a valid owner, so a
+// later ownerless line (a `*`, a `/scripts/`, ...) cannot strip its ownership.
+function checkCriticalOwnership(file, rules, target, isExplicitForm) {
+  if (!rules.some(({ pattern, owned }) => owned && isExplicitForm(pattern))) {
+    return [violation(file, "codeowners-critical-path", `CODEOWNERS must own "${target}" with an explicit line`)];
+  }
+  const effective = rules.findLast(({ pattern }) => codeownersPatternMatches(pattern, target));
+  if (effective.owned) return [];
+  return [
+    violation(file, "codeowners-critical-path", `a later CODEOWNERS line "${effective.pattern}" overrides ownership of "${target}" and has no valid owner (CODEOWNERS is last-match-wins); give it an owner or move it above the explicit line`),
+  ];
+}
+
+// CODEOWNERS must own `*` and name the critical directories and files
+// explicitly, and no later line may strip their owner (see above).
 export function checkCodeowners(text, file = ".github/CODEOWNERS") {
   const rules = text
     .split(/\r?\n/)
@@ -689,10 +718,11 @@ export function checkCodeowners(text, file = ".github/CODEOWNERS") {
   if (!rules.some(({ pattern, owned }) => pattern === "*" && owned)) {
     violations.push(violation(file, "codeowners-default", 'CODEOWNERS must contain a "*" rule with at least one owner'));
   }
-  for (const critical of CODEOWNERS_CRITICAL_PATHS) {
-    if (!rules.some(({ pattern, owned }) => normalizeOwnedPath(pattern) === critical && owned)) {
-      violations.push(violation(file, "codeowners-critical-path", `CODEOWNERS must own "${critical}" with an explicit line`));
-    }
+  for (const directory of CODEOWNERS_CRITICAL_PATHS) {
+    violations.push(...checkCriticalOwnership(file, rules, directory, (pattern) => normalizeOwnedPath(pattern) === directory));
+  }
+  for (const criticalFile of CODEOWNERS_CRITICAL_FILES) {
+    violations.push(...checkCriticalOwnership(file, rules, criticalFile, (pattern) => pattern.replace(/^\//, "") === criticalFile));
   }
   return violations;
 }

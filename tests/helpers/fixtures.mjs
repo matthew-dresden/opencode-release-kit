@@ -23,15 +23,10 @@ export const EXPECTED_REQUIRED_WORKFLOW_CHECKS = {
   "codeql.yml": ["analyze (javascript-typescript)", "analyze (actions)"],
 };
 
-// Paths CODEOWNERS must own with an explicit line: the critical directories and
-// the two files that are the policy gate itself.
-export const EXPECTED_CODEOWNERS_CRITICAL_PATHS = [
-  ".github",
-  "actions",
-  "infra",
-  "scripts/check-workflows.mjs",
-  "scripts/workflow-policy.mjs",
-];
+// Directories CODEOWNERS must own with an explicit line, and the two files that
+// are the policy gate itself (pinned by exact path only).
+export const EXPECTED_CODEOWNERS_CRITICAL_PATHS = [".github", "actions", "infra"];
+export const EXPECTED_CODEOWNERS_CRITICAL_FILES = ["scripts/check-workflows.mjs", "scripts/workflow-policy.mjs"];
 
 export const EXPECTED_GOVERNANCE_FILES = [
   ".editorconfig",
