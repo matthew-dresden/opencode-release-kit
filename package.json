@@ -1,0 +1,22 @@
+{
+  "name": "@matthew-dresden/opencode-release-kit",
+  "version": "0.0.0",
+  "description": "Shared release and merge-gate automation for the opencode plugin repos: tested node scripts (today the workflow and governance policy checks); composite actions and the OIDC CloudFormation role are planned",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:hooks": "node --test scripts/security/*.test.mjs",
+    "lint": "find . -name node_modules -prune -o -name '*.mjs' -print | xargs -n1 node --check",
+    "check:license": "node scripts/check-license.mjs",
+    "check:workflows": "node scripts/check-workflows.mjs",
+    "prepare": "bash scripts/security/install-hooks.sh"
+  },
+  "devDependencies": {
+    "yaml": "2.9.1"
+  }
+}

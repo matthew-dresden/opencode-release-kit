@@ -1,0 +1,8 @@
+# Default owner for everything.
+* @matthew-dresden
+
+# Critical paths are listed explicitly so a future change to the default
+# rule can never silently drop review of them.
+/.github/** @matthew-dresden
+/infra/** @matthew-dresden
+/actions/** @matthew-dresden
