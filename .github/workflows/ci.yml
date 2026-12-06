@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate PR title (conventional commits, breaking ! supported)
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 -m ci.validate_pr_title --title "$PR_TITLE"
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Syntax check (node --check over every .mjs)
+        shell: bash
+        run: npm run lint
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install pinned dev dependencies (no lifecycle scripts)
+        shell: bash
+        run: npm ci --ignore-scripts
+
+      - name: Tests (node --test)
+        shell: bash
+        run: npm test
+
+  license-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: License and NOTICE compliance
+        shell: bash
+        run: npm run check:license
+
+  workflow-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install pinned dev dependencies (no lifecycle scripts)
+        shell: bash
+        run: npm ci --ignore-scripts
+
+      - name: Workflow and governance policy over the real files
+        shell: bash
+        run: npm run check:workflows
+
+      - name: Workflow policy tests (positive and negative fixtures)
+        shell: bash
+        run: node --test tests/workflow-policy.test.mjs
+
+  version-immutability:
+    # Release-bot PRs are exempt: the release pipeline owns the version field.
+    # The identity comes from the RELEASE_BOT_LOGIN repo variable and the gate
+    # is fail-closed: when the variable is unset, the exemption matches
+    # nobody and the check runs on every PR.
+    if: github.event.pull_request.user.login != vars.RELEASE_BOT_LOGIN
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Version immutability (package.json version is release-automation-owned)
+        shell: bash
+        run: python3 -m ci.check_version_immutability --base-ref origin/main

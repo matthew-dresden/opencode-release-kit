@@ -1,0 +1,29 @@
+#!/bin/sh
+# House rule: no secret-shaped material (real, test, or synthetic) in code or
+# history, ever. Real credentials come from AWS SSM at runtime. Test crypto
+# material is generated at runtime.
+#
+# The scan itself is the shared scripts/security/scan-history.sh (also run by
+# CI): full history, reviewed baseline, redacted. Located relative to this
+# hook so it works from any cwd or worktree.
+set -e
+
+hook_dir="$(cd "$(dirname "$0")" && pwd)"
+
+if ! sh "$hook_dir/../scripts/security/scan-history.sh"; then
+  cat >&2 <<'MSG'
+
+SECRET-SHAPED MATERIAL FOUND IN REPO HISTORY (OR THE SCAN COULD NOT RUN): PUSH BLOCKED.
+Remediation:
+  - A new finding must be removed from the change. Never reintroduce keys,
+    tokens, or credentials, real, test, or synthetic. Use AWS SSM at runtime
+    for real credentials and runtime generation for test crypto material.
+  - The baseline (.gitleaks-baseline.json) may only be extended with an
+    owner-approved finding class, in a reviewed baseline commit; never to
+    silence a new finding.
+  - Purging history (git filter-repo) is only for real secrets, and only as
+    an owner decision.
+  See scripts/security/README.md.
+MSG
+  exit 1
+fi
