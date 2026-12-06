@@ -9,8 +9,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
-import { checkAction, checkWorkflow, listWorkflowFiles } from "../scripts/workflow-policy.mjs";
+import { PRIVILEGED_TRIGGERS, PRIVILEGED_TRIGGER_ALLOWLIST, checkAction, checkWorkflow, listWorkflowFiles } from "../scripts/workflow-policy.mjs";
 import {
+  EXPECTED_PRIVILEGED_TRIGGERS,
+  EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST,
   REPO_ROOT,
   SHA,
   cleanupScratch,
@@ -24,6 +26,9 @@ import {
 after(cleanupScratch);
 
 const rulesOf = (text, file = "fixture.yml") => checkWorkflow(file, text).map((v) => v.rule);
+
+// The owner-approved allowlist a fixture named fixture.yml would need for the privileged triggers.
+const APPROVED = { privilegedAllowlist: ["fixture.yml"] };
 
 function assertViolation(violations, rule, detail) {
   const hit = violations.find((v) => v.rule === rule);
@@ -567,6 +572,9 @@ describe("event-interpolation-in-run", () => {
 });
 
 describe("pull-request-target-checkout", () => {
+  // This block tests the checkout rules alone, so the fixture is approved for the privileged trigger.
+  const checkApproved = (text) => checkWorkflow("fixture.yml", text, APPROVED);
+  const rulesOf = (text) => checkApproved(text).map((v) => v.rule);
   const triggers = [
     ["pull_request_target (mapping)", "on:\n  pull_request_target:"],
     ["pull_request_target (string)", "on: pull_request_target"],
@@ -593,7 +601,7 @@ describe("pull-request-target-checkout", () => {
       it(`flags ${triggerName} checking out ${refName}`, () => {
         const quoted = ref.includes('"') ? `'${ref}'` : `"${ref}"`;
         const text = workflow({ on, checkoutWith: `with:\n          persist-credentials: false\n          ref: ${quoted}` });
-        const violations = checkWorkflow("fixture.yml", text);
+        const violations = checkApproved(text);
         assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
         assertViolation(violations, "pull-request-target-checkout", ref);
       });
@@ -610,7 +618,7 @@ describe("pull-request-target-checkout", () => {
         on: "on:\n  pull_request_target:",
         checkoutWith: `with:\n          persist-credentials: false\n          repository: "${repository}"`,
       });
-      const violations = checkWorkflow("fixture.yml", text);
+      const violations = checkApproved(text);
       assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
       assertViolation(violations, "pull-request-target-checkout", repository);
     });
@@ -655,6 +663,171 @@ describe("pull-request-target-checkout", () => {
       steps: `- uses: ./actions/local\n        with:\n          ref: \${{ github.event.pull_request.head.sha }}`,
     });
     assert.deepEqual(rulesOf(text), []);
+  });
+});
+
+describe("privileged-trigger", () => {
+  const PRT = "on:\n  pull_request_target:";
+  const WR = "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]";
+
+  it("the policy exports the privileged triggers and an empty owner-approved allowlist, against hard-coded expectations", () => {
+    assert.deepEqual([...PRIVILEGED_TRIGGERS], EXPECTED_PRIVILEGED_TRIGGERS);
+    assert.deepEqual([...PRIVILEGED_TRIGGER_ALLOWLIST], EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST);
+  });
+
+  const denied = [
+    ["pull_request_target as a string", "on: pull_request_target", ["pull_request_target"]],
+    ["workflow_run as a string", "on: workflow_run", ["workflow_run"]],
+    ["pull_request_target in an array", "on: [pull_request_target]", ["pull_request_target"]],
+    ["workflow_run in an array", "on: [workflow_run]", ["workflow_run"]],
+    ["pull_request_target as a block list", "on:\n  - pull_request_target", ["pull_request_target"]],
+    ["pull_request_target as a mapping key", PRT, ["pull_request_target"]],
+    ["workflow_run as a mapping key", WR, ["workflow_run"]],
+    ["pull_request_target as a mapping key with a null value", "on:\n  pull_request_target: null", ["pull_request_target"]],
+    ["pull_request_target with configuration", "on:\n  pull_request_target:\n    types: [opened]", ["pull_request_target"]],
+    ["pull_request_target mixed with push in an array", "on: [push, pull_request_target]", ["pull_request_target"]],
+    ["pull_request_target mixed with pull_request in an array", "on: [pull_request, pull_request_target]", ["pull_request_target"]],
+    ["workflow_run mixed with push and pull_request in a mapping", "on:\n  push:\n  pull_request:\n  workflow_run:\n    workflows: [CI]", ["workflow_run"]],
+    ["pull_request_target mixed with workflow_dispatch in a mapping", "on:\n  workflow_dispatch:\n  pull_request_target:", ["pull_request_target"]],
+    ["an upper-case string", "on: PULL_REQUEST_TARGET", ["pull_request_target"]],
+    ["a mixed-case array entry", "on: [Push, Workflow_Run]", ["workflow_run"]],
+    ["an upper-case mapping key", "on:\n  WORKFLOW_RUN:\n    workflows: [CI]", ["workflow_run"]],
+    ["a mixed-case mapping key", "on:\n  Pull_Request_Target:", ["pull_request_target"]],
+    ["both triggers in an array", "on: [workflow_run, pull_request_target]", ["pull_request_target", "workflow_run"]],
+    ["both triggers in a mapping", "on:\n  workflow_run:\n  pull_request_target:", ["pull_request_target", "workflow_run"]],
+    ["the same trigger spelled twice", "on: [pull_request_target, PULL_REQUEST_TARGET]", ["pull_request_target"]],
+    ["a quoted \"on\" key", '"on":\n  pull_request_target:', ["pull_request_target"]],
+    ["a single-quoted 'on' key", "'on': workflow_run", ["workflow_run"]],
+    ["a trigger reached through a YAML alias as the whole value", "x-trigger: &t pull_request_target\non: *t", ["pull_request_target"]],
+    ["a trigger reached through a YAML alias inside an array", "x-trigger: &t workflow_run\non: [push, *t]", ["workflow_run"]],
+    ["a trigger reached through a YAML alias as a mapping key", "x-trigger: &t pull_request_target\non:\n  *t :", ["pull_request_target"]],
+    ["a mapping reached through a YAML alias", "x-on: &o\n  workflow_run:\n    workflows: [CI]\non: *o", ["workflow_run"]],
+  ];
+  for (const [name, on, expected] of denied) {
+    it(`denies ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ on }));
+      assert.deepEqual(violations.map((v) => v.rule), expected.map(() => "privileged-trigger"), JSON.stringify(violations));
+      expected.forEach((trigger, index) => {
+        const { message, file } = violations[index];
+        assert.equal(file, "fixture.yml");
+        assert.ok(message.includes(`"${trigger}"`), message);
+        assert.ok(message.includes("fixture.yml"), message);
+        assert.ok(message.includes('"pull_request"') && message.includes("no secrets, read-only token for forks"), message);
+        assert.ok(message.includes("owner") && message.includes("PRIVILEGED_TRIGGER_ALLOWLIST"), message);
+      });
+    });
+  }
+
+  it("names the workflow as it was given, including a directory", () => {
+    const [violation] = checkWorkflow(".github/workflows/deploy.yml", workflow({ on: PRT }));
+    assert.equal(violation.file, ".github/workflows/deploy.yml");
+    assert.ok(violation.message.includes(".github/workflows/deploy.yml"), violation.message);
+  });
+
+  const unprivileged = [
+    ["pull_request as a string", "on: pull_request"],
+    ["push as a string", "on: push"],
+    ["workflow_dispatch as a string", "on: workflow_dispatch"],
+    ["schedule", "on:\n  schedule:\n    - cron: '0 0 * * 1'"],
+    ["workflow_call", "on:\n  workflow_call:"],
+    ["workflow_call as a string", "on: workflow_call"],
+    ["pull_request in a mapping", "on:\n  pull_request:\n    types: [opened]"],
+    ["an array of unprivileged triggers", "on: [push, pull_request, workflow_dispatch]"],
+    ["a mapping of unprivileged triggers", "on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n  schedule:\n    - cron: '0 0 * * 1'"],
+    ["a trigger that merely contains a privileged name", "on: [pull_request_target_x, my_workflow_run, workflow_runs]"],
+    ["a trigger-looking value that is not a trigger key", "on:\n  workflow_dispatch:\n    inputs:\n      workflow_run:\n        description: pull_request_target\n        type: string"],
+    ["a filter value naming a privileged trigger", "on:\n  push:\n    branches: [pull_request_target, workflow_run]"],
+    ["a quoted \"on\" key with an unprivileged trigger", '"on":\n  push:'],
+  ];
+  for (const [name, on] of unprivileged) {
+    it(`allows ${name}`, () => {
+      assert.deepEqual(rulesOf(workflow({ on })), []);
+    });
+  }
+
+  it("does not read a job or step that merely mentions pull_request_target or workflow_run as a trigger", () => {
+    const text = workflow({
+      jobExtra: "# pull_request_target workflow_run\n    if: github.event_name != 'pull_request_target'",
+      steps: `${runScript("echo pull_request_target workflow_run", { name: "pull_request_target workflow_run" })}`,
+    });
+    assert.deepEqual(rulesOf(text), []);
+  });
+
+  describe("owner-approved allowlist", () => {
+    const check = (file, on, privilegedAllowlist) => checkWorkflow(file, workflow({ on }), { privilegedAllowlist });
+    const rulesFor = (...args) => check(...args).map((v) => v.rule);
+
+    it("is empty by default: with no option the trigger is denied", () => {
+      assert.deepEqual(rulesOf(workflow({ on: PRT })), ["privileged-trigger"]);
+    });
+
+    it("is empty by default: an options object without an allowlist still denies", () => {
+      assert.deepEqual(checkWorkflow("fixture.yml", workflow({ on: PRT }), {}).map((v) => v.rule), ["privileged-trigger"]);
+    });
+
+    it("an explicitly empty allowlist denies", () => {
+      assert.deepEqual(rulesFor("fixture.yml", PRT, []), ["privileged-trigger"]);
+    });
+
+    for (const [name, on] of [["pull_request_target", PRT], ["workflow_run", WR], ["both triggers", "on: [pull_request_target, workflow_run]"]]) {
+      it(`permits ${name} for a file whose name is allowlisted`, () => {
+        assert.deepEqual(rulesFor("approved.yml", on, ["approved.yml"]), []);
+      });
+    }
+
+    it("still flags a different file name that is not allowlisted", () => {
+      assert.deepEqual(rulesFor("other.yml", PRT, ["approved.yml"]), ["privileged-trigger"]);
+    });
+
+    it("does not match by prefix, suffix or case", () => {
+      for (const file of ["approved.yml.bak", "my-approved.yml", "approved.yaml", "Approved.yml"]) {
+        assert.deepEqual(rulesFor(file, PRT, ["approved.yml"]), ["privileged-trigger"], file);
+      }
+    });
+
+    it("matches by base name: a path to an allowlisted file behaves like the bare name", () => {
+      assert.deepEqual(rulesFor(".github/workflows/approved.yml", PRT, ["approved.yml"]), []);
+      assert.deepEqual(rulesFor("approved.yml", PRT, ["approved.yml"]), []);
+      assert.deepEqual(rulesFor(".github/workflows/other.yml", PRT, ["approved.yml"]), ["privileged-trigger"]);
+      assert.deepEqual(rulesFor("other.yml", PRT, ["approved.yml"]), ["privileged-trigger"]);
+    });
+
+    it("an allowlist entry that is a path, not a base name, never matches", () => {
+      assert.deepEqual(rulesFor("approved.yml", PRT, [".github/workflows/approved.yml"]), ["privileged-trigger"]);
+      assert.deepEqual(rulesFor(".github/workflows/approved.yml", PRT, [".github/workflows/approved.yml"]), ["privileged-trigger"]);
+    });
+
+    it("the allowlist does not exempt a workflow from the other rules", () => {
+      const text = workflow({ on: PRT, checkoutUses: "actions/checkout@v7" });
+      assert.deepEqual(checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] }).map((v) => v.rule), ["unpinned-action"]);
+    });
+
+    it("an allowlisted workflow is STILL flagged for checking out PR-controlled code", () => {
+      const text = workflow({
+        on: PRT,
+        checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.event.pull_request.head.sha }}"',
+        steps: runScript("gh pr checkout 1", { name: "fetch" }),
+      });
+      const violations = checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] });
+      assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout", "pull-request-target-checkout"]);
+    });
+
+    it("the same workflow under a name that is not allowlisted gets the trigger violation too", () => {
+      const text = workflow({
+        on: PRT,
+        checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.event.pull_request.head.sha }}"',
+      });
+      const violations = checkWorkflow("other.yml", text, { privilegedAllowlist: ["approved.yml"] });
+      assert.deepEqual(violations.map((v) => v.rule).sort(), ["privileged-trigger", "pull-request-target-checkout"]);
+    });
+
+    it("the checkout rules apply to an upper-case spelling of the trigger as well", () => {
+      const text = workflow({
+        on: "on: WORKFLOW_RUN",
+        checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.event.workflow_run.head_sha }}"',
+      });
+      assert.deepEqual(checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] }).map((v) => v.rule), ["pull-request-target-checkout"]);
+    });
   });
 });
 
@@ -985,10 +1158,20 @@ describe("checkWorkflow input handling", () => {
     assert.throws(() => checkWorkflow("blank.yml", ""), /blank\.yml: workflow has no jobs mapping/);
   });
 
-  it("tolerates a workflow with no on key", () => {
-    const text = "name: x\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n";
-    assert.deepEqual(checkWorkflow("fixture.yml", text), []);
-  });
+  // A workflow without a readable trigger must never read as "no privileged trigger".
+  const noReadableTrigger = [
+    ["no on key", ""],
+    ["a null on", "on:\n"],
+    ["an explicit null on", "on: null\n"],
+    ["a number on", "on: 7\n"],
+    ["a boolean on", "on: true\n"],
+  ];
+  for (const [name, on] of noReadableTrigger) {
+    it(`fails loudly, naming the file, on ${name}`, () => {
+      const text = `name: x\n${on}permissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n`;
+      assert.throws(() => checkWorkflow("trigger.yml", text), /trigger\.yml: workflow has no readable "on" trigger \(string, list or mapping\)/);
+    });
+  }
 
   it("tolerates a null job (an empty mapping value)", () => {
     const text = "name: x\non: push\npermissions: {}\njobs:\n  a:\n";
@@ -1072,6 +1255,9 @@ describe("unpinned-container-image", () => {
 });
 
 describe("pull_request_target / workflow_run: derived refs and run bodies", () => {
+  // This block tests the checkout rules alone, so the fixture is approved for the privileged trigger.
+  const checkApproved = (text) => checkWorkflow("fixture.yml", text, APPROVED);
+  const rulesOf = (text) => checkApproved(text).map((v) => v.rule);
   const PRT = "on:\n  pull_request_target:";
   const WR = "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]";
   const checkoutWith = (key, value) => `with:\n          persist-credentials: false\n          ${key}: "${value}"`;
@@ -1081,7 +1267,7 @@ describe("pull_request_target / workflow_run: derived refs and run bodies", () =
     for (const expression of derived) {
       for (const key of ["ref", "repository"]) {
         it(`flags ${key}: \${{ ${expression} }} (cannot be proven not to be PR-controlled)`, () => {
-          const violations = checkWorkflow("fixture.yml", workflow({ on, checkoutWith: checkoutWith(key, `\${{ ${expression} }}`) }));
+          const violations = checkApproved(workflow({ on, checkoutWith: checkoutWith(key, `\${{ ${expression} }}`) }));
           assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
           assertViolation(violations, "pull-request-target-checkout", expression);
           assertViolation(violations, "pull-request-target-checkout", `takes the ${key} `);
@@ -1132,7 +1318,7 @@ describe("pull_request_target / workflow_run: derived refs and run bodies", () =
   for (const on of [PRT, WR]) {
     for (const [name, script] of forbiddenRuns) {
       it(`flags ${name} in a ${on.includes("workflow_run") ? "workflow_run" : "pull_request_target"} run body`, () => {
-        const violations = checkWorkflow("fixture.yml", workflow({ on, steps: runScript(script, { name: "fetch" }) }));
+        const violations = checkApproved(workflow({ on, steps: runScript(script, { name: "fetch" }) }));
         const hit = violations.find((v) => v.rule === "pull-request-target-checkout");
         assert.ok(hit, JSON.stringify(violations));
         assert.ok(hit.message.includes('"fetch"'), hit.message);
@@ -1157,7 +1343,7 @@ describe("pull_request_target / workflow_run: derived refs and run bodies", () =
   for (const [command, cmd] of [["gh pr checkout", "gh pr checkout 1"], ["git fetch of a PR ref", "git fetch origin refs/pull/1/head"]]) {
     for (const [name, template] of wrappers) {
       it(`flags ${command} after ${name}`, () => {
-        const violations = checkWorkflow("fixture.yml", workflow({ on: PRT, steps: runScript(template.replace("CMD", cmd), { name: "fetch" }) }));
+        const violations = checkApproved(workflow({ on: PRT, steps: runScript(template.replace("CMD", cmd), { name: "fetch" }) }));
         assert.ok(violations.some((v) => v.rule === "pull-request-target-checkout"), JSON.stringify(violations));
       });
     }

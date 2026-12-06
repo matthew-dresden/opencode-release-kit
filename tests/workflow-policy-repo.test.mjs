@@ -9,6 +9,8 @@ import { after, describe, it } from "node:test";
 import {
   CODEOWNERS_CRITICAL_PATHS,
   GOVERNANCE_FILES,
+  PRIVILEGED_TRIGGERS,
+  PRIVILEGED_TRIGGER_ALLOWLIST,
   REQUIRED_DEPENDABOT_ECOSYSTEMS,
   REQUIRED_WORKFLOWS,
   checkCodeowners,
@@ -16,10 +18,14 @@ import {
   checkGitleaksBaseline,
   checkGitleaksConfig,
   checkRepository,
+  checkWorkflow,
   listActionFiles,
+  listWorkflowFiles,
 } from "../scripts/workflow-policy.mjs";
 import {
   EXPECTED_GOVERNANCE_FILES,
+  EXPECTED_PRIVILEGED_TRIGGERS,
+  EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST,
   EXPECTED_REQUIRED_WORKFLOWS,
   INLINE_ALLOW_MARKER,
   REPO_ROOT,
@@ -54,6 +60,14 @@ describe("the policy's own lists, against independently hard-coded expectations"
 
   it("CODEOWNERS_CRITICAL_PATHS", () => {
     assert.deepEqual([...CODEOWNERS_CRITICAL_PATHS].sort(), [".github", "actions", "infra"]);
+  });
+
+  it("PRIVILEGED_TRIGGERS", () => {
+    assert.deepEqual([...PRIVILEGED_TRIGGERS], EXPECTED_PRIVILEGED_TRIGGERS);
+  });
+
+  it("PRIVILEGED_TRIGGER_ALLOWLIST is empty: approving a workflow is an owner decision made in a reviewed change", () => {
+    assert.deepEqual([...PRIVILEGED_TRIGGER_ALLOWLIST], EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST);
   });
 
   for (const file of EXPECTED_GOVERNANCE_FILES) {
@@ -135,6 +149,51 @@ describe("checkRepository: required workflows and governance files", () => {
     const file = path.join(dir, ".github", "workflows", "actionlint.yml");
     writeFileSync(file, readFileSync(file, "utf8").replace("pull_request:", "pull_request:\n    paths:\n      - 'x/**'"));
     assert.deepEqual(rules(checkRepository(dir)), ["actionlint-paths-filter"]);
+  });
+});
+
+describe("checkRepository: privileged triggers", () => {
+  const triggers = [
+    ["pull_request_target as a mapping", "pull_request_target", "on:\n  pull_request_target:"],
+    ["pull_request_target as a string", "pull_request_target", "on: pull_request_target"],
+    ["workflow_run as a mapping", "workflow_run", "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]"],
+    ["workflow_run in an array", "workflow_run", "on: [push, workflow_run]"],
+  ];
+  for (const [name, trigger, on] of triggers) {
+    for (const extension of ["yml", "yaml"]) {
+      it(`reports ${name} in an extra .${extension} workflow, with the default (empty) allowlist`, () => {
+        const dir = scratchRepo();
+        writeRepoFile(dir, `.github/workflows/extra.${extension}`, workflow({ on }));
+        const violations = checkRepository(dir);
+        assert.deepEqual(violations.map((v) => `${v.file}:${v.rule}`), [`extra.${extension}:privileged-trigger`]);
+        assert.ok(violations[0].message.includes(`"${trigger}"`), violations[0].message);
+      });
+    }
+  }
+
+  it("reports a privileged trigger even when the extra workflow has the name of an approved-looking file", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".github/workflows/approved.yml", workflow({ on: "on: pull_request_target" }));
+    assert.deepEqual(rules(checkRepository(dir)), ["privileged-trigger"]);
+  });
+
+  it("reports a privileged trigger added to a real workflow", () => {
+    const dir = scratchRepo();
+    const file = path.join(dir, ".github", "workflows", "ci.yml");
+    const before = readFileSync(file, "utf8");
+    const after_ = before.replace(/^on:\n/m, "on:\n  workflow_run:\n    workflows: [other]\n");
+    assert.notEqual(after_, before, "the replacement must change the workflow");
+    writeFileSync(file, after_);
+    const violations = checkRepository(dir);
+    assert.deepEqual(violations.map((v) => `${v.file}:${v.rule}`), ["ci.yml:privileged-trigger"]);
+  });
+
+  it("reports nothing about privileged triggers for the real repository", () => {
+    assert.deepEqual(checkRepository(REPO_ROOT).filter((v) => v.rule === "privileged-trigger"), []);
+    for (const name of listWorkflowFiles(REPO_ROOT)) {
+      const text = real(path.join(".github", "workflows", name));
+      assert.deepEqual(checkWorkflow(name, text).filter((v) => v.rule === "privileged-trigger"), [], name);
+    }
   });
 });
 

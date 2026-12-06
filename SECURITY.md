@@ -38,7 +38,7 @@ the git history, ever.
 The policy gate (`npm run check:workflows`, CI job `workflow-policy`) mechanically checks:
 
 - in every workflow **and** composite action (step rules): actions pinned to full commit SHAs, `shell: bash` on every run step, no attacker-controllable expression (`github.event.*`, `github.head_ref`, `inputs.*`, and values copied through `env.*`, `steps.*.outputs.*`, `needs.*.outputs.*`) inside `run:` scripts or `with.script`, `persist-credentials: false` on checkouts, and hardened `curl` downloads;
-- in workflows **only** (job rules): declared permissions with no write scope at the workflow top level and no `write-all`, GitHub-hosted runners only, no `secrets: inherit`, digest-pinned container and service images, and no checkout of PR-controlled code in a `pull_request_target` or `workflow_run` workflow.
+- in workflows **only** (job rules): declared permissions with no write scope at the workflow top level and no `write-all`, GitHub-hosted runners only, no `secrets: inherit`, digest-pinned container and service images, and no `pull_request_target` or `workflow_run` trigger unless the owner approved that workflow file in `PRIVILEGED_TRIGGER_ALLOWLIST` (empty today); even an approved workflow may not check out PR-controlled code.
 
 The README lists the complete set.
 

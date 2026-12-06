@@ -13,7 +13,7 @@
 // Scope: every .github/workflows/*.y(a)ml file and every composite action
 // (actions/**/action.y(a)ml) gets the step rules (pins, shell, injection,
 // checkout credentials, curl hardening); workflows additionally get the
-// job-level rules (permissions, runners, secrets, pull_request_target).
+// job-level rules (permissions, runners, secrets, privileged triggers).
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
@@ -52,6 +52,17 @@ export const REQUIRED_DEPENDABOT_ECOSYSTEMS = ["github-actions", "npm"];
 
 // Paths CODEOWNERS must name explicitly (beyond the `*` default).
 export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions"];
+
+// Triggers that run with the base repository's secrets and a write-capable
+// token while being triggerable from fork content. A workflow using one is
+// denied unless its file base name is in the allowlist below.
+export const PRIVILEGED_TRIGGERS = ["pull_request_target", "workflow_run"];
+
+// Workflow file base names under .github/workflows that the owner approved for
+// a privileged trigger. EMPTY today. Growing it is an owner-approved, reviewed
+// change, exactly like the gitleaks baseline; it is never a way to silence a
+// finding, and an allowlisted workflow is still subject to the checkout rules.
+export const PRIVILEGED_TRIGGER_ALLOWLIST = [];
 
 const GITLEAKS_BASELINE_FILE = ".gitleaks-baseline.json";
 const GITLEAKS_CONFIG_FILE = ".gitleaks.toml";
@@ -133,11 +144,21 @@ function parseYamlDocument(file, text) {
   return document;
 }
 
-function triggerNames(on) {
+// The trigger names a workflow's `on` holds (string, list or mapping form).
+// Fails fast on anything else: a workflow without a readable trigger must never
+// read as "no privileged trigger".
+function triggerNames(file, on) {
   if (typeof on === "string") return [on];
-  if (Array.isArray(on)) return on;
+  if (Array.isArray(on)) return on.map(String);
   if (isMapping(on)) return Object.keys(on);
-  return [];
+  throw new Error(`${file}: workflow has no readable "on" trigger (string, list or mapping)`);
+}
+
+// The privileged triggers a workflow uses, in PRIVILEGED_TRIGGERS order, each
+// once. Matched case-insensitively so an unusual spelling fails closed.
+function privilegedTriggersIn(file, on) {
+  const used = new Set(triggerNames(file, on).map((name) => name.toLowerCase()));
+  return PRIVILEGED_TRIGGERS.filter((trigger) => used.has(trigger));
 }
 
 function normalizeExpression(text) {
@@ -356,9 +377,20 @@ function checkSecretsInherit(file, doc) {
     .map(([jobId]) => violation(file, "secrets-inherit", `job "${jobId}" passes "secrets: inherit"; pass only the secrets the called workflow needs`));
 }
 
+// Deny-by-default: these triggers run with the base repository's secrets and a
+// write-capable token while being triggerable from fork content. Only a
+// workflow file base name the owner put in the allowlist may use one.
+function checkPrivilegedTriggers(file, doc, privilegedAllowlist) {
+  if (privilegedAllowlist.includes(path.basename(file))) return [];
+  return privilegedTriggersIn(file, doc.on).map((trigger) =>
+    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which runs with the base repository's secrets and a write-capable token on fork-triggerable events; use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
+  );
+}
+
+// Defence in depth for an allowlisted workflow: it must still never check out
+// PR-controlled code.
 function checkPullRequestTarget(file, doc, entries) {
-  const triggers = triggerNames(doc.on);
-  if (!triggers.includes("pull_request_target") && !triggers.includes("workflow_run")) return [];
+  if (privilegedTriggersIn(file, doc.on).length === 0) return [];
   const violations = [];
   const privileged = "in a pull_request_target/workflow_run workflow";
   for (const { label, node } of entries) {
@@ -411,8 +443,10 @@ function checkSteps(file, document, entries) {
   ];
 }
 
-// All workflow rules over one workflow file's text.
-export function checkWorkflow(file, text) {
+// All workflow rules over one workflow file's text. `privilegedAllowlist` is
+// the set of workflow file base names the owner approved for a privileged
+// trigger; it defaults to the (empty) PRIVILEGED_TRIGGER_ALLOWLIST.
+export function checkWorkflow(file, text, { privilegedAllowlist = PRIVILEGED_TRIGGER_ALLOWLIST } = {}) {
   const document = parseYamlDocument(file, text);
   const doc = document.toJS();
   if (!isMapping(doc) || !isMapping(doc.jobs)) {
@@ -425,6 +459,7 @@ export function checkWorkflow(file, text) {
     ...checkRunners(file, doc),
     ...checkContainerImages(file, doc),
     ...checkSecretsInherit(file, doc),
+    ...checkPrivilegedTriggers(file, doc, privilegedAllowlist),
     ...checkPullRequestTarget(file, doc, entries.filter((entry) => !entry.isJob)),
     ...checkActionlintTriggers(file, doc),
   ];

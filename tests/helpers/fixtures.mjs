@@ -37,6 +37,13 @@ export const EXPECTED_GOVERNANCE_FILES = [
   "scripts/security/scan-history.sh",
 ];
 
+// The triggers that run with the base repository's secrets and a write-capable
+// token while being triggerable from fork content, and the workflow file base
+// names the owner approved for them (none today; growing it is a reviewed,
+// owner-approved change, like the gitleaks baseline).
+export const EXPECTED_PRIVILEGED_TRIGGERS = ["pull_request_target", "workflow_run"];
+export const EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST = [];
+
 // The string the policy forbids in any file, assembled at runtime so this
 // repository never contains it literally.
 export const INLINE_ALLOW_MARKER = ["gitleaks", "allow"].join(":");

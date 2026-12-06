@@ -36,7 +36,7 @@ Workflows **only** get the job rules:
 - permissions declared; no write scope at the workflow top level; no `write-all`,
 - GitHub-hosted runner labels only (a `${{ matrix.x }}` runner is resolved against the literal matrix values); no `secrets: inherit`,
 - container and service images pinned by `@sha256:` digest,
-- no checkout, `gh pr checkout` or PR-ref `git fetch`/`checkout` of PR-controlled code in a `pull_request_target` or `workflow_run` workflow,
+- no `pull_request_target` or `workflow_run` trigger: both are denied by default (use `pull_request`); only an owner-approved `PRIVILEGED_TRIGGER_ALLOWLIST` entry (empty today, a reviewed change like the gitleaks baseline) permits one, and even then no checkout, `gh pr checkout` or PR-ref `git fetch`/`checkout` of PR-controlled code,
 - `actionlint.yml` has no `paths` filter, so the required check always reports.
 
 Repository files:

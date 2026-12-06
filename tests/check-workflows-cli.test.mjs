@@ -5,7 +5,7 @@ import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
-import { REPO_ROOT, cleanupScratch, makeTempDir, scratchRepo } from "./helpers/fixtures.mjs";
+import { REPO_ROOT, cleanupScratch, makeTempDir, scratchRepo, workflow, writeRepoFile } from "./helpers/fixtures.mjs";
 
 const script = path.join(REPO_ROOT, "scripts", "check-workflows.mjs");
 
@@ -50,6 +50,21 @@ describe("check-workflows CLI", () => {
     assert.match(result.stderr, /^  - ci\.yml: \[unpinned-action\] /m);
     assert.equal(result.stdout, "");
   });
+
+  for (const [trigger, on] of [
+    ["pull_request_target", "on:\n  pull_request_target:"],
+    ["workflow_run", "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]"],
+  ]) {
+    it(`exits 1 with the privileged-trigger rule for a ${trigger} workflow`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, ".github/workflows/privileged.yml", workflow({ on }));
+      const result = run(dir);
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(result.stderr, /^workflow policy FAILED with 1 violation\(s\):\n/);
+      assert.match(result.stderr, new RegExp(`^  - privileged\\.yml: \\[privileged-trigger\\] .*"${trigger}"`, "m"));
+      assert.equal(result.stdout, "");
+    });
+  }
 
   it("counts and prints every violation, one line each", () => {
     const dir = scratchRepo();
