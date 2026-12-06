@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately through GitHub private vulnerability reporting:
+Report vulnerabilities privately through GitHub private vulnerability reporting (a repository setting the owner enables):
 <https://github.com/matthew-dresden/opencode-release-kit/security/advisories/new>.
 
 Do not open a public issue, pull request, or discussion for a vulnerability, and
@@ -28,15 +28,17 @@ the git history, ever.
 - Test crypto material and dummy tokens are generated at runtime inside the test.
 - Enforcement: the `githooks/` (pre-commit and pre-push, via gitleaks), the
   `security` workflow (baselined full-history gitleaks scan on every push and
-  PR), and GitHub secret scanning with push protection. See
+  PR), and, as a repository setting, GitHub secret scanning with push protection. See
   [`scripts/security/README.md`](scripts/security/README.md).
 - If you find a secret in this repository, report it privately as above. Do not
   rewrite history yourself; purging is an owner decision.
 
 ## Workflow hardening
 
-The policy gate (`npm run check:workflows`, CI job `workflow-policy`) enforces,
-for every workflow: actions pinned to full commit SHAs, `shell: bash` on every
-run step, declared least-privilege `permissions`, no `${{ github.event.* }}`
-interpolation inside `run:` scripts, and no checkout of PR-controlled code in a
-`pull_request_target` workflow.
+The policy gate (`npm run check:workflows`, CI job `workflow-policy`) mechanically checks, for every workflow and composite action: actions pinned to full commit SHAs, `shell: bash` on every run step, declared permissions with no write scope at the workflow top level and no `write-all`, no attacker-controllable expression (`github.event.*`, `github.head_ref`, `inputs.*`, ...) inside `run:` scripts, `persist-credentials: false` on checkouts, no checkout of PR-controlled code in a `pull_request_target` or `workflow_run` workflow, GitHub-hosted runners only, no `secrets: inherit`, and hardened `curl` downloads. The README lists the complete set.
+
+Per-job least privilege beyond "declared, no top-level write, no `write-all`" is a reviewed convention, not machine-checked.
+
+## Repository settings (owner-configured)
+
+These protections are GitHub repository settings, not files in this repository, and are not verified by any check here: private vulnerability reporting, secret scanning and push protection, Dependabot security updates, branch protection and the required status checks, and the tag ruleset.

@@ -1,7 +1,7 @@
 {
   "name": "@matthew-dresden/opencode-release-kit",
   "version": "0.0.0",
-  "description": "Shared, tested release and merge-gate automation (node scripts, composite GitHub Actions, CloudFormation OIDC role) for the opencode plugin repos",
+  "description": "Shared release and merge-gate automation for the opencode plugin repos: tested node scripts (today the workflow and governance policy checks); composite actions and the OIDC CloudFormation role are planned",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",

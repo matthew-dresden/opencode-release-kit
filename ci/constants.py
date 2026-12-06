@@ -1,22 +1,13 @@
-"""Shared constants for CI and release pipeline scripts.
+"""Shared constants for the conventional-commit CI checks.
 
-Adapted from the prose-style release pipeline. The only difference: the
-version-bearing file is package.json (JSON syntax) instead of
-pyproject.toml/SKILL.md (TOML/frontmatter).
-
-All configurable values used across multiple scripts are defined here.
-Scripts that accept CLI arguments use these as defaults, allowing
-runtime override via argparse.
+Copied from the sibling repositories' ci/constants.py (identical in all eight;
+originally adapted from github.com/matthew-dresden/prose-style). Only what the
+two modules in this package use is kept: the version-bearing file list and the
+conventional-commit parsing tables. The release pipeline unit re-adds what it
+needs (release commit prefix, changelog sections, tag prefix), with tests.
 """
 
 import re
-
-# Release pipeline
-RELEASE_COMMIT_PREFIX = "chore(release):"
-CHANGELOG_HEADER = "# Changelog\n"
-TAG_PREFIX = "v"
-INITIAL_VERSION = (0, 0, 0)
-VALID_BUMP_TYPES = frozenset({"major", "minor", "patch"})
 
 # Version files managed exclusively by the release pipeline
 VERSION_FILE_PATHS = ("package.json",)
@@ -30,35 +21,3 @@ MINOR_TYPES = frozenset(
     {"feat", "perf", "build", "ci", "revert", "release", "meta", "module"}
 )
 PATCH_TYPES = frozenset({"fix", "chore", "docs", "style", "refactor", "test"})
-
-# Release commit parsing: captures the version from "chore(release): vX.Y.Z"
-RELEASE_COMMIT_VERSION_PATTERN = re.compile(r"^chore\(release\):\s*v?(\d+\.\d+\.\d+)")
-
-# Changelog section ordering
-SECTION_ORDER = [
-    "Breaking Changes",
-    "Added",
-    "Changed",
-    "Fixed",
-    "Documentation",
-    "Maintenance",
-    "Reverted",
-]
-
-# Commit type to changelog section mapping
-COMMIT_TYPE_TO_SECTION = {
-    "feat": "Added",
-    "fix": "Fixed",
-    "refactor": "Changed",
-    "perf": "Changed",
-    "docs": "Documentation",
-    "chore": "Maintenance",
-    "build": "Maintenance",
-    "ci": "Maintenance",
-    "revert": "Reverted",
-    "style": "Maintenance",
-    "test": "Maintenance",
-    "release": "Maintenance",
-    "meta": "Maintenance",
-    "module": "Added",
-}

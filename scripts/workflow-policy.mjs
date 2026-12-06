@@ -1,6 +1,7 @@
-// Workflow and governance policy checks, as pure functions over file text.
+// Workflow and governance policy checks, as pure functions over file text
+// (plus the small filesystem walkers that feed them).
 //
-// Used by tests/workflow-policy.test.mjs (positive: the real repository;
+// Used by tests/workflow-policy*.test.mjs (positive: the real repository;
 // negative: deliberately bad fixtures) and by scripts/check-workflows.mjs
 // (the `npm run check:workflows` gate and the CI `workflow-policy` job).
 //
@@ -8,10 +9,15 @@
 //   { file, rule, message }
 // and throws (fail fast) when its input cannot be interpreted at all, so an
 // unparseable workflow can never read as "no violations".
+//
+// Scope: every .github/workflows/*.y(a)ml file and every composite action
+// (actions/**/action.y(a)ml) gets the step rules (pins, shell, injection,
+// checkout credentials, curl hardening); workflows additionally get the
+// job-level rules (permissions, runners, secrets, pull_request_target).
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
-import { parse } from "yaml";
+import { parse, parseDocument } from "yaml";
 
 // The workflow files the repository must always ship.
 export const REQUIRED_WORKFLOWS = ["ci.yml", "actionlint.yml", "security.yml", "codeql.yml"];
@@ -47,18 +53,56 @@ export const REQUIRED_DEPENDABOT_ECOSYSTEMS = ["github-actions", "npm"];
 // Paths CODEOWNERS must name explicitly (beyond the `*` default).
 export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions"];
 
-const FULL_SHA = /^[^@\s]+@[0-9a-f]{40}$/;
+const GITLEAKS_BASELINE_FILE = ".gitleaks-baseline.json";
+const GITLEAKS_CONFIG_FILE = ".gitleaks.toml";
+const GITLEAKS_IGNORE_FILE = ".gitleaksignore";
+// Assembled at runtime so this file never contains the marker itself.
+const INLINE_ALLOW_MARKER = ["gitleaks", "allow"].join(":");
+const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
+
+// owner/repo[/path]@<40 lowercase hex>
+const ACTION_PIN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^@\s]+)?@[0-9a-f]{40}$/;
 const DOCKER_DIGEST = /^docker:\/\/\S+@sha256:[0-9a-f]{64}$/;
-const USES_LINE = /^\s*(?:-\s+)?uses:\s*(['"]?)([^\s'"#]+)\1\s*(#.*)?$/;
-const VERSION_COMMENT = /#\s*v?\d/;
+// A trailing comment such as `# v4.1.2`, `# v4`, `# v1.2.3-rc.1 (note)`.
+const VERSION_COMMENT = /^\s*v\d+(?:\.\d+)*(?:[-+][\w.]+)?(?:\s|$)/;
 const EXPRESSION = /\$\{\{([\s\S]*?)\}\}/g;
-const UNTRUSTED_CONTEXT = /\bgithub\.event\.|\bgithub\.head_ref\b|\bgithub\s*\[\s*['"](?:event|head_ref)['"]\s*\]/;
+
+// Expression contexts an attacker (a PR author, an issue author, a branch
+// name, a workflow_dispatch caller) controls. Matched on the normalized
+// expression (lower-cased, `['x']` brackets rewritten to `.x`).
+//   - github.event and everything under it, or the whole object
+//   - github.head_ref / ref_name / ref / actor / triggering_actor
+//   - inputs (any form)
+//   - the bare github object (toJSON(github)); this also covers dynamic
+//     github[...] indexing, since `github` is then not followed by a dot
+// Deliberately NOT flagged: steps.*.outputs.*, env.*, needs.*.outputs.*,
+// matrix.*. They are intermediate values whose provenance is decided by the
+// step that produced them, and that step is itself subject to this rule (an
+// untrusted value can only reach them through an expression we already flag,
+// or through env:, which is the sanctioned pattern). Flagging them would force
+// indirection with no safety gain.
+const UNTRUSTED_CONTEXTS = [
+  /\bgithub\.event\b/,
+  /\bgithub\.(?:head_ref|ref_name|ref|actor|triggering_actor)\b/,
+  /\binputs\b/,
+  /\bgithub\b(?!\.)/,
+];
 const PR_HEAD_REF = /github\.event\.pull_request\.(?:head|merge)|github\.head_ref|refs\/pull\/|github\.event\.workflow_run\.head/;
 const PR_HEAD_REPOSITORY = /\.head\.repo|head_repository/;
 const PATH_FILTER_KEYS = ["paths", "paths-ignore"];
+// GitHub-hosted runner labels only (public repository policy).
+const HOSTED_RUNNER = /^(?:ubuntu|windows|macos)-(?:latest|\d+(?:\.\d+)*)(?:-(?:arm(?:64)?|xlarge|large|intel))*$/i;
+const CURL_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*(?:\S*\/)?curl(?:\s|$)/;
+const CURL_PROTO = /--proto\s+['"]?=https['"]?(?=\s|$)/;
+const CURL_TLS = /--tlsv1\.[23](?=\s|$)/;
+const CODEOWNER = /^(?:@[\w.-]+(?:\/[\w.-]+)?|[^@\s]+@[^@\s]+\.[^@\s]+)$/;
 
 function violation(file, rule, message) {
   return { file, rule, message };
+}
+
+function isMapping(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function parseYaml(file, text) {
@@ -69,8 +113,12 @@ function parseYaml(file, text) {
   }
 }
 
-function isMapping(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+function parseYamlDocument(file, text) {
+  const document = parseDocument(text);
+  if (document.errors.length > 0) {
+    throw new Error(`${file}: invalid YAML: ${document.errors[0].message}`);
+  }
+  return document;
 }
 
 function triggerNames(on) {
@@ -80,46 +128,109 @@ function triggerNames(on) {
   return [];
 }
 
-function stepLabel(jobId, step, index) {
-  return `job "${jobId}" step ${step.name ? `"${step.name}"` : `#${index + 1}`}`;
+function normalizeExpression(text) {
+  return text.toLowerCase().replace(/\[\s*(['"])([^'"]*)\1\s*\]/g, ".$2");
 }
 
-function checkUsesPins(file, text, doc) {
-  const violations = [];
-  const uses = [];
-  for (const [jobId, job] of Object.entries(doc.jobs)) {
-    if (typeof job.uses === "string") uses.push({ where: `job "${jobId}"`, value: job.uses });
-    (job.steps ?? []).forEach((step, index) => {
-      if (typeof step.uses === "string") uses.push({ where: stepLabel(jobId, step, index), value: step.uses });
+function untrustedExpressions(script) {
+  return [...script.matchAll(EXPRESSION)]
+    .map((match) => match[1].replace(/\s+/g, " ").trim())
+    .filter((expression) => {
+      const normalized = normalizeExpression(expression);
+      return UNTRUSTED_CONTEXTS.some((pattern) => pattern.test(normalized));
     });
+}
+
+const usesOf = (step) => (typeof step.uses === "string" ? step.uses.toLowerCase() : "");
+const isCheckout = (step) => usesOf(step).startsWith("actions/checkout@");
+
+// The steps (and reusable-workflow jobs carrying `uses`) a document holds, as
+// { label, path, node } so rules can report a label and read YAML comments.
+function stepEntries(prefix, stepsPath, steps) {
+  if (!Array.isArray(steps)) return [];
+  return steps
+    .map((step, index) => ({
+      label: `${prefix} step ${isMapping(step) && step.name ? `"${step.name}"` : `#${index + 1}`}`,
+      path: [...stepsPath, index],
+      node: step,
+    }))
+    .filter((entry) => isMapping(entry.node));
+}
+
+function workflowEntries(doc) {
+  const entries = [];
+  for (const [jobId, job] of Object.entries(doc.jobs)) {
+    if (!isMapping(job)) continue;
+    if (typeof job.uses === "string") entries.push({ label: `job "${jobId}"`, path: ["jobs", jobId], node: job, isJob: true });
+    entries.push(...stepEntries(`job "${jobId}"`, ["jobs", jobId, "steps"], job.steps));
   }
-  for (const { where, value } of uses) {
-    if (value.startsWith("./")) continue;
-    const pinned = value.startsWith("docker://") ? DOCKER_DIGEST.test(value) : FULL_SHA.test(value);
+  return entries;
+}
+
+function checkPins(file, document, entries) {
+  const violations = [];
+  for (const { label, path: entryPath, node } of entries) {
+    if (typeof node.uses !== "string" || node.uses.startsWith("./")) continue;
+    const value = node.uses;
+    const pinned = value.startsWith("docker://") ? DOCKER_DIGEST.test(value) : ACTION_PIN.test(value);
     if (!pinned) {
-      violations.push(violation(file, "unpinned-action", `${where} uses "${value}": pin it to a full 40-hex commit SHA (docker images to an @sha256 digest)`));
-    }
-  }
-  // A SHA pin without its version comment is unreviewable: text-level check.
-  for (const line of text.split("\n")) {
-    const match = USES_LINE.exec(line);
-    if (!match) continue;
-    const value = match[2];
-    if (FULL_SHA.test(value) && !VERSION_COMMENT.test(match[3] ?? "")) {
-      violations.push(violation(file, "missing-version-comment", `"${value}" is SHA-pinned without a trailing "# vX.Y.Z" version comment`));
+      violations.push(violation(file, "unpinned-action", `${label} uses "${value}": pin it to a full 40-hex commit SHA (docker images to an @sha256 digest)`));
+    } else if (!value.startsWith("docker://")) {
+      const comment = document.getIn([...entryPath, "uses"], true)?.comment ?? "";
+      if (!VERSION_COMMENT.test(comment)) {
+        violations.push(violation(file, "missing-version-comment", `${label} uses "${value}": a SHA pin needs a trailing "# vX.Y.Z" version comment`));
+      }
     }
   }
   return violations;
 }
 
-function checkShell(file, doc) {
+function checkShell(file, entries) {
+  return entries
+    .filter(({ node }) => node.run !== undefined && node.shell !== "bash")
+    .map(({ label, node }) =>
+      violation(file, "missing-shell", `${label} has a run script without "shell: bash" (found: ${JSON.stringify(node.shell ?? null)})`),
+    );
+}
+
+// Scripts a step executes: its run script and any `with.script` input (the
+// github-script action and look-alikes evaluate it as code).
+function scriptsOf(step) {
+  const scripts = [];
+  if (typeof step.run === "string") scripts.push(["run script", step.run]);
+  if (isMapping(step.with) && typeof step.with.script === "string") scripts.push(["script input", step.with.script]);
+  return scripts;
+}
+
+function checkInterpolation(file, entries) {
   const violations = [];
-  for (const [jobId, job] of Object.entries(doc.jobs)) {
-    (job.steps ?? []).forEach((step, index) => {
-      if (step.run !== undefined && step.shell !== "bash") {
-        violations.push(violation(file, "missing-shell", `${stepLabel(jobId, step, index)} has a run script without "shell: bash" (found: ${JSON.stringify(step.shell ?? null)})`));
+  for (const { label, node } of entries) {
+    for (const [kind, script] of scriptsOf(node)) {
+      for (const expression of untrustedExpressions(script)) {
+        violations.push(violation(file, "event-interpolation-in-run", `${label} interpolates "\${{ ${expression} }}" into a ${kind}; pass it through env: instead`));
       }
-    });
+    }
+  }
+  return violations;
+}
+
+function checkCheckoutCredentials(file, entries) {
+  return entries
+    .filter(({ node }) => isCheckout(node))
+    .filter(({ node }) => ![false, "false"].includes(node.with?.["persist-credentials"]))
+    .map(({ label }) => violation(file, "checkout-persist-credentials", `${label} checks out without "persist-credentials: false"`));
+}
+
+function checkCurl(file, entries) {
+  const violations = [];
+  for (const { label, node } of entries) {
+    if (typeof node.run !== "string") continue;
+    const logicalLines = node.run.replace(/\\\r?\n/g, " ").split(/\r?\n/);
+    for (const line of logicalLines) {
+      if (CURL_COMMAND.test(line) && !(CURL_PROTO.test(line) && CURL_TLS.test(line))) {
+        violations.push(violation(file, "curl-insecure", `${label} runs curl without --proto '=https' and --tlsv1.2: ${line.trim()}`));
+      }
+    }
   }
   return violations;
 }
@@ -141,6 +252,7 @@ function checkPermissions(file, doc) {
     violations.push(violation(file, "top-level-write-permission", `workflow-level permissions grant "${scope}: write"; declare "permissions: {}" (or read scopes) at the top and grant writes per job`));
   }
   for (const [jobId, job] of Object.entries(doc.jobs)) {
+    if (!isMapping(job)) continue;
     if (topLevel === undefined && job.permissions === undefined) {
       violations.push(violation(file, "missing-permissions", `job "${jobId}" has no permissions and the workflow declares none at the top level`));
     }
@@ -151,44 +263,40 @@ function checkPermissions(file, doc) {
   return violations;
 }
 
-function untrustedExpressions(script) {
-  return [...script.matchAll(EXPRESSION)].map((match) => match[1].trim()).filter((expr) => UNTRUSTED_CONTEXT.test(expr));
-}
-
-function checkEventInterpolation(file, doc) {
+function checkRunners(file, doc) {
   const violations = [];
   for (const [jobId, job] of Object.entries(doc.jobs)) {
-    (job.steps ?? []).forEach((step, index) => {
-      const scripts = [];
-      if (typeof step.run === "string") scripts.push(["run script", step.run]);
-      if (typeof step.uses === "string" && step.uses.startsWith("actions/github-script@") && typeof step.with?.script === "string") {
-        scripts.push(["github-script body", step.with.script]);
-      }
-      for (const [kind, script] of scripts) {
-        for (const expr of untrustedExpressions(script)) {
-          violations.push(violation(file, "event-interpolation-in-run", `${stepLabel(jobId, step, index)} interpolates "\${{ ${expr} }}" into a ${kind}; pass it through env: instead`));
-        }
-      }
-    });
+    if (!isMapping(job) || job["runs-on"] === undefined) continue;
+    const runsOn = job["runs-on"];
+    const labels = Array.isArray(runsOn) ? runsOn : [runsOn];
+    const hosted = labels.length > 0 && labels.every((label) => typeof label === "string" && HOSTED_RUNNER.test(label));
+    if (!hosted) {
+      violations.push(violation(file, "non-github-hosted-runner", `job "${jobId}" runs on ${JSON.stringify(runsOn)}; only literal GitHub-hosted labels (ubuntu-*, windows-*, macos-*) are allowed in this public repository`));
+    }
   }
   return violations;
 }
 
-function checkPullRequestTarget(file, doc) {
-  if (!triggerNames(doc.on).includes("pull_request_target")) return [];
+function checkSecretsInherit(file, doc) {
+  return Object.entries(doc.jobs)
+    .filter(([, job]) => isMapping(job) && job.secrets === "inherit")
+    .map(([jobId]) => violation(file, "secrets-inherit", `job "${jobId}" passes "secrets: inherit"; pass only the secrets the called workflow needs`));
+}
+
+function checkPullRequestTarget(file, doc, entries) {
+  const triggers = triggerNames(doc.on);
+  if (!triggers.includes("pull_request_target") && !triggers.includes("workflow_run")) return [];
   const violations = [];
-  for (const [jobId, job] of Object.entries(doc.jobs)) {
-    (job.steps ?? []).forEach((step, index) => {
-      if (typeof step.uses !== "string" || !step.uses.startsWith("actions/checkout@")) return;
-      const ref = String(step.with?.ref ?? "");
-      const repository = String(step.with?.repository ?? "");
-      if (PR_HEAD_REF.test(ref)) {
-        violations.push(violation(file, "pull-request-target-checkout", `${stepLabel(jobId, step, index)} checks out the PR head ref "${ref}" in a pull_request_target workflow`));
-      }
-      if (PR_HEAD_REPOSITORY.test(repository)) {
-        violations.push(violation(file, "pull-request-target-checkout", `${stepLabel(jobId, step, index)} checks out the PR head repository "${repository}" in a pull_request_target workflow`));
-      }
-    });
+  for (const { label, node } of entries) {
+    if (!isCheckout(node)) continue;
+    const ref = String(node.with?.ref ?? "");
+    const repository = String(node.with?.repository ?? "");
+    if (PR_HEAD_REF.test(normalizeExpression(ref))) {
+      violations.push(violation(file, "pull-request-target-checkout", `${label} checks out the PR-controlled ref "${ref}" in a pull_request_target/workflow_run workflow`));
+    }
+    if (PR_HEAD_REPOSITORY.test(normalizeExpression(repository))) {
+      violations.push(violation(file, "pull-request-target-checkout", `${label} checks out the PR head repository "${repository}" in a pull_request_target/workflow_run workflow`));
+    }
   }
   return violations;
 }
@@ -207,54 +315,133 @@ function checkActionlintTriggers(file, doc) {
   return violations;
 }
 
+function checkSteps(file, document, entries) {
+  const stepsOnly = entries.filter((entry) => !entry.isJob);
+  return [
+    ...checkPins(file, document, entries),
+    ...checkShell(file, stepsOnly),
+    ...checkInterpolation(file, stepsOnly),
+    ...checkCheckoutCredentials(file, stepsOnly),
+    ...checkCurl(file, stepsOnly),
+  ];
+}
+
 // All workflow rules over one workflow file's text.
 export function checkWorkflow(file, text) {
-  const doc = parseYaml(file, text);
+  const document = parseYamlDocument(file, text);
+  const doc = document.toJS();
   if (!isMapping(doc) || !isMapping(doc.jobs)) {
     throw new Error(`${file}: workflow has no jobs mapping`);
   }
+  const entries = workflowEntries(doc);
   return [
-    ...checkUsesPins(file, text, doc),
-    ...checkShell(file, doc),
+    ...checkSteps(file, document, entries),
     ...checkPermissions(file, doc),
-    ...checkEventInterpolation(file, doc),
-    ...checkPullRequestTarget(file, doc),
+    ...checkRunners(file, doc),
+    ...checkSecretsInherit(file, doc),
+    ...checkPullRequestTarget(file, doc, entries.filter((entry) => !entry.isJob)),
     ...checkActionlintTriggers(file, doc),
   ];
 }
 
-// dependabot.yml must cover every required ecosystem for the root directory.
+// The step rules over one composite action's text. Non-composite actions have
+// no steps and are skipped.
+export function checkAction(file, text) {
+  const document = parseYamlDocument(file, text);
+  const doc = document.toJS();
+  if (!isMapping(doc) || !isMapping(doc.runs)) {
+    throw new Error(`${file}: action has no runs mapping`);
+  }
+  if (doc.runs.using !== "composite") return [];
+  return checkSteps(file, document, stepEntries("composite action", ["runs", "steps"], doc.runs.steps));
+}
+
+// dependabot.yml must cover every required ecosystem for the root directory,
+// and every update entry must set a cooldown.
 export function checkDependabot(text, file = ".github/dependabot.yml") {
   const doc = parseYaml(file, text);
-  const updates = isMapping(doc) && Array.isArray(doc.updates) ? doc.updates : [];
+  const updates = (isMapping(doc) && Array.isArray(doc.updates) ? doc.updates : []).filter(isMapping);
   const covers = (entry, ecosystem) =>
     entry["package-ecosystem"] === ecosystem && (entry.directory === "/" || (Array.isArray(entry.directories) && entry.directories.includes("/")));
-  return REQUIRED_DEPENDABOT_ECOSYSTEMS.filter((ecosystem) => !updates.some((entry) => isMapping(entry) && covers(entry, ecosystem))).map((ecosystem) =>
+  const violations = REQUIRED_DEPENDABOT_ECOSYSTEMS.filter((ecosystem) => !updates.some((entry) => covers(entry, ecosystem))).map((ecosystem) =>
     violation(file, "dependabot-ecosystem", `dependabot must cover the "${ecosystem}" ecosystem for directory "/"`),
   );
+  for (const entry of updates) {
+    const days = entry.cooldown?.["default-days"];
+    if (!Number.isInteger(days) || days < 1) {
+      violations.push(violation(file, "dependabot-cooldown", `dependabot entry for "${entry["package-ecosystem"]}" must set cooldown.default-days to a positive integer`));
+    }
+  }
+  return violations;
 }
 
 function normalizeOwnedPath(pattern) {
-  return pattern.replace(/^\//, "").replace(/(?:\/\*\*|\/\*|\/)$/, "");
+  return pattern.replace(/^\//, "").replace(/(?:\/\*\*|\/)$/, "");
 }
 
-// CODEOWNERS must own `*` and name the critical paths explicitly.
+// CODEOWNERS must own `*` and name the critical paths explicitly. A pattern
+// covers a directory only in the forms `dir`, `dir/` and `dir/**`; `dir/*`
+// owns only the files directly inside it, not nested ones.
 export function checkCodeowners(text, file = ".github/CODEOWNERS") {
   const rules = text
-    .split("\n")
-    .map((line) => line.trim())
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+#.*$/, "").trim())
     .filter((line) => line !== "" && !line.startsWith("#"))
-    .map((line) => line.split(/\s+/));
+    .map((line) => line.split(/\s+/))
+    .map(([pattern, ...owners]) => ({ pattern, owned: owners.length > 0 && owners.every((owner) => CODEOWNER.test(owner)) }));
   const violations = [];
-  if (!rules.some(([pattern, ...owners]) => pattern === "*" && owners.length > 0)) {
+  if (!rules.some(({ pattern, owned }) => pattern === "*" && owned)) {
     violations.push(violation(file, "codeowners-default", 'CODEOWNERS must contain a "*" rule with at least one owner'));
   }
   for (const critical of CODEOWNERS_CRITICAL_PATHS) {
-    if (!rules.some(([pattern, ...owners]) => normalizeOwnedPath(pattern) === critical && owners.length > 0)) {
+    if (!rules.some(({ pattern, owned }) => normalizeOwnedPath(pattern) === critical && owned)) {
       violations.push(violation(file, "codeowners-critical-path", `CODEOWNERS must own "${critical}" with an explicit line`));
     }
   }
   return violations;
+}
+
+// The gitleaks baseline must stay the empty array. Growing it is a decision
+// the owner makes in a reviewed baseline commit, never a way to silence a
+// finding.
+export function checkGitleaksBaseline(text, file = GITLEAKS_BASELINE_FILE) {
+  let baseline;
+  try {
+    baseline = JSON.parse(text);
+  } catch {
+    return [violation(file, "gitleaks-baseline", `${file} is not valid JSON; it must be the empty array [] (baseline growth requires owner approval)`)];
+  }
+  if (!Array.isArray(baseline) || baseline.length > 0) {
+    return [violation(file, "gitleaks-baseline", `${file} must be the empty array []; baseline growth is an owner-approved change, never a way to silence a finding`)];
+  }
+  return [];
+}
+
+// .gitleaks.toml must extend the default ruleset: [extend] useDefault = true.
+export function checkGitleaksConfig(text, file = GITLEAKS_CONFIG_FILE) {
+  let section = null;
+  let extendsDefaults = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const header = /^(\[\[?)\s*([^\]\s]+)\s*\]\]?\s*(?:#.*)?$/.exec(line);
+    if (header) {
+      section = `${header[1]}${header[2]}`;
+    } else if (section === "[extend" && /^useDefault\s*=\s*true\s*(?:#.*)?$/.test(line)) {
+      extendsDefaults = true;
+    }
+  }
+  return extendsDefaults ? [] : [violation(file, "gitleaks-config", `${file} must extend the default rules: "[extend]" with "useDefault = true"`)];
+}
+
+function walkFiles(root, relDir = "") {
+  const entries = readdirSync(path.join(root, relDir), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  const files = [];
+  for (const entry of entries) {
+    const rel = relDir === "" ? entry.name : `${relDir}/${entry.name}`;
+    if (entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name)) files.push(...walkFiles(root, rel));
+    else if (entry.isFile()) files.push(rel);
+  }
+  return files;
 }
 
 // Workflow file names under <root>/.github/workflows, sorted.
@@ -266,9 +453,25 @@ export function listWorkflowFiles(root) {
     .sort();
 }
 
+// Relative paths of composite action files under <root>/actions; an absent
+// directory means the repository ships no actions (yet).
+export function listActionFiles(root) {
+  if (!existsSync(path.join(root, "actions"))) return [];
+  return walkFiles(root, "actions").filter((rel) => /(?:^|\/)action\.ya?ml$/.test(rel));
+}
+
 function readIfPresent(root, relPath) {
   const full = path.join(root, relPath);
   return existsSync(full) ? readFileSync(full, "utf8") : null;
+}
+
+function checkInlineAllowMarkers(root) {
+  return walkFiles(root)
+    .filter((rel) => {
+      const content = readFileSync(path.join(root, rel));
+      return !content.includes(0) && content.includes(INLINE_ALLOW_MARKER);
+    })
+    .map((rel) => violation(rel, "gitleaks-inline-allow", `${rel} contains an inline gitleaks allow marker; remove the secret instead of suppressing the finding`));
 }
 
 // Every check over the repository checked out at <root>.
@@ -284,6 +487,9 @@ export function checkRepository(root) {
   for (const name of workflows) {
     violations.push(...checkWorkflow(name, readFileSync(path.join(root, ".github", "workflows", name), "utf8")));
   }
+  for (const rel of listActionFiles(root)) {
+    violations.push(...checkAction(rel, readFileSync(path.join(root, rel), "utf8")));
+  }
 
   const present = new Set();
   for (const file of GOVERNANCE_FILES) {
@@ -297,11 +503,19 @@ export function checkRepository(root) {
     }
   }
 
-  if (present.has(".github/dependabot.yml")) {
-    violations.push(...checkDependabot(readFileSync(path.join(root, ".github/dependabot.yml"), "utf8")));
+  const contentChecks = [
+    [".github/dependabot.yml", checkDependabot],
+    [".github/CODEOWNERS", checkCodeowners],
+    [GITLEAKS_BASELINE_FILE, checkGitleaksBaseline],
+    [GITLEAKS_CONFIG_FILE, checkGitleaksConfig],
+  ];
+  for (const [file, check] of contentChecks) {
+    if (present.has(file)) violations.push(...check(readFileSync(path.join(root, file), "utf8")));
   }
-  if (present.has(".github/CODEOWNERS")) {
-    violations.push(...checkCodeowners(readFileSync(path.join(root, ".github/CODEOWNERS"), "utf8")));
+
+  if (existsSync(path.join(root, GITLEAKS_IGNORE_FILE))) {
+    violations.push(violation(GITLEAKS_IGNORE_FILE, "gitleaks-ignore-file", `${GITLEAKS_IGNORE_FILE} must not exist; fix the finding instead of ignoring it`));
   }
+  violations.push(...checkInlineAllowMarkers(root));
   return violations;
 }

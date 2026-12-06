@@ -1,7 +1,11 @@
 """Check that version fields are not manually modified.
 
-Adapted from the prose-style release pipeline: the version-bearing file is
-package.json instead of pyproject.toml/SKILL.md.
+Provenance: copied from ci/check_version_immutability.py of
+github.com/matthew-dresden/opencode-model-profiles (byte-identical in all eight
+sibling plugin repositories), adapted from the prose-style release pipeline: the
+version-bearing file is package.json instead of pyproject.toml/SKILL.md. The only
+change made in this repository: a base ref starting with "-" is rejected, so it
+can never be parsed by git as an option.
 
 The package.json "version" field is managed exclusively by the release
 pipeline. Manual edits to it must be rejected in CI.
@@ -40,8 +44,16 @@ def get_removed_version_lines(base_ref: str) -> list[str]:
         List of removed or modified lines matching the version pattern.
 
     Raises:
-        SystemExit: If the git command fails.
+        SystemExit: If the base ref looks like an option (it would be parsed by
+            git as a flag) or the git command fails.
     """
+    if base_ref.startswith("-"):
+        print(
+            f"::error::Invalid base ref {base_ref!r}: a ref must not start with '-'",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     result = subprocess.run(
         ["git", "diff", f"{base_ref}..HEAD", "--", *VERSION_FILE_PATHS],
         capture_output=True,

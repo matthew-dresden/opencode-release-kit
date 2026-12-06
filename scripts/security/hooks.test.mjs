@@ -19,6 +19,7 @@ const repoRoot = resolve(here, "..", "..");
 const scanScript = join(here, "scan-history.sh");
 const installScript = join(here, "install-hooks.sh");
 const prePushHook = join(repoRoot, "githooks", "pre-push");
+const preCommitHook = join(repoRoot, "githooks", "pre-commit");
 
 const BASELINE_FILE = ".gitleaks-baseline.json";
 // gitleaks exits 1 when it reports findings.
@@ -212,6 +213,34 @@ describe("scan-history.sh", () => {
     assert.ok(!output(result).includes(fresh), "scan output must not contain the secret value");
   });
 
+  it("lists the location of a new finding (verbose output) without the value", async () => {
+    const { repo } = await makeBaselinedRepo("location");
+    const fresh = generateSecretValue();
+    await commitFile(repo, "other.conf", secretLine(fresh), "add another config");
+    const result = scan(repo);
+    assert.equal(result.status, LEAKS_FOUND_EXIT, output(result));
+    assert.match(output(result), /File:\s+other\.conf/);
+    assert.match(output(result), /Line:\s+1\b/);
+    assert.ok(!output(result).includes(fresh));
+  });
+
+  it("works from a subdirectory of the repository (cwd independent): passes when baselined", async () => {
+    const { repo } = await makeBaselinedRepo("subdir-pass");
+    await mkdir(join(repo.dir, "deep", "er"), { recursive: true });
+    const result = run("sh", [scanScript], { cwd: join(repo.dir, "deep", "er"), env: repo.ctx.env });
+    assert.equal(result.status, 0, output(result));
+  });
+
+  it("works from a subdirectory of the repository (cwd independent): blocks a new finding", async () => {
+    const { repo } = await makeBaselinedRepo("subdir-block");
+    const fresh = generateSecretValue();
+    await commitFile(repo, "other.conf", secretLine(fresh), "add another config");
+    await mkdir(join(repo.dir, "deep"), { recursive: true });
+    const result = run("sh", [scanScript], { cwd: join(repo.dir, "deep"), env: repo.ctx.env });
+    assert.equal(result.status, LEAKS_FOUND_EXIT, output(result));
+    assert.match(output(result), /leaks found: 1\b/);
+  });
+
   it("blocks a baselined line that is changed in a new commit", async () => {
     const { repo, value } = await makeBaselinedRepo("changed");
     await commitFile(repo, "app.conf", `${secretLine(value).trimEnd()} # changed\n`, "change line");
@@ -234,9 +263,9 @@ describe("scan-history.sh", () => {
     const repo = await makeRepo("no-baseline");
     await commitFile(repo, "readme.txt", "hello\n", "init");
     const result = scan(repo);
-    assert.notEqual(result.status, 0, output(result));
-    assert.ok(output(result).includes(BASELINE_FILE), output(result));
-    assert.match(output(result), /refusing to scan/);
+    assert.equal(result.status, 1, output(result));
+    assert.ok(result.stderr.includes(BASELINE_FILE), output(result));
+    assert.match(result.stderr, /refusing to scan/);
     assert.doesNotMatch(output(result), /leaks found|commits scanned/, "gitleaks must not have run");
   });
 });
@@ -246,8 +275,9 @@ describe("scan-history.sh regression pins", () => {
     const { repo } = await makeBaselinedRepo("no-gitleaks");
     const binDir = await pathWithoutGitleaks();
     const result = run(join(binDir, "sh"), [scanScript], { cwd: repo.dir, env: { ...repo.ctx.env, PATH: binDir } });
-    assert.notEqual(result.status, 0, output(result));
-    assert.match(output(result), /gitleaks is not on PATH/);
+    assert.equal(result.status, 1, output(result));
+    assert.match(result.stderr, /gitleaks is not on PATH/);
+    assert.equal(result.stdout, "");
     assert.doesNotMatch(output(result), /leaks found|commits scanned/, "gitleaks must not have run");
   });
 
@@ -270,7 +300,7 @@ describe("githooks/pre-push without a baseline", () => {
     await commitFile(repo, "readme.txt", "hello\n", "init");
     const result = run("sh", [prePushHook], repo.ctx);
     assert.equal(result.status, 1, output(result));
-    assert.match(output(result), /PUSH BLOCKED/);
+    assert.match(result.stderr, /PUSH BLOCKED/);
     assert.ok(output(result).includes(BASELINE_FILE), output(result));
     assert.doesNotMatch(output(result), /leaks found|commits scanned/, "gitleaks must not have run");
   });
@@ -292,6 +322,72 @@ describe("githooks/pre-push", () => {
   });
 });
 
+describe("githooks/pre-commit", () => {
+  async function stage(repo, relPath, content) {
+    await writeFile(join(repo.dir, relPath), content);
+    mustRun("git", ["add", relPath], repo.ctx);
+  }
+
+  it("blocks a staged secret, says COMMIT BLOCKED with remediation, and never prints the value", async () => {
+    const repo = await makeRepo("pre-commit-block");
+    const value = generateSecretValue();
+    await stage(repo, "app.conf", secretLine(value));
+    const result = run("sh", [preCommitHook], repo.ctx);
+    assert.equal(result.status, 1, output(result));
+    assert.match(result.stderr, /COMMIT BLOCKED/);
+    assert.match(result.stderr, /Remediation:/);
+    assert.match(result.stderr, /AWS SSM/);
+    assert.match(output(result), /leaks found: 1\b/);
+    assert.match(output(result), /File:\s+app\.conf/);
+    assert.ok(!output(result).includes(value), "hook output must not contain the secret value");
+  });
+
+  it("passes a clean staged change", async () => {
+    const repo = await makeRepo("pre-commit-clean");
+    await stage(repo, "readme.txt", "hello\n");
+    const result = run("sh", [preCommitHook], repo.ctx);
+    assert.equal(result.status, 0, output(result));
+    assert.doesNotMatch(output(result), /COMMIT BLOCKED/);
+  });
+
+  it("scans only staged content: an unstaged secret in a tracked file does not block", async () => {
+    const repo = await makeRepo("pre-commit-unstaged");
+    await commitFile(repo, "app.conf", "mode = test\n", "init");
+    await stage(repo, "readme.txt", "hello\n");
+    await writeFile(join(repo.dir, "app.conf"), secretLine(generateSecretValue()));
+    const result = run("sh", [preCommitHook], repo.ctx);
+    assert.equal(result.status, 0, output(result));
+  });
+
+  it("scans only staged content: an untracked secret file does not block", async () => {
+    const repo = await makeRepo("pre-commit-untracked");
+    await stage(repo, "readme.txt", "hello\n");
+    await writeFile(join(repo.dir, "loose.conf"), secretLine(generateSecretValue()));
+    const result = run("sh", [preCommitHook], repo.ctx);
+    assert.equal(result.status, 0, output(result));
+  });
+
+  it("blocks a secret staged in a modification of a tracked file", async () => {
+    const repo = await makeRepo("pre-commit-modified");
+    await commitFile(repo, "app.conf", "mode = test\n", "init");
+    await stage(repo, "app.conf", secretLine(generateSecretValue()));
+    const result = run("sh", [preCommitHook], repo.ctx);
+    assert.equal(result.status, 1, output(result));
+    assert.match(output(result), /COMMIT BLOCKED/);
+  });
+
+  it("fails with the install message and no scan when gitleaks is not on PATH", async () => {
+    const repo = await makeRepo("pre-commit-no-gitleaks");
+    await stage(repo, "readme.txt", "hello\n");
+    const binDir = await pathWithoutGitleaks(["cat"]);
+    const result = run(join(binDir, "sh"), [preCommitHook], { cwd: repo.dir, env: { ...repo.ctx.env, PATH: binDir } });
+    assert.equal(result.status, 1, output(result));
+    assert.match(result.stderr, /gitleaks is not on PATH\. Install it \(e\.g\. 'brew install gitleaks'\), then retry\./);
+    assert.equal(result.stdout, "");
+    assert.doesNotMatch(output(result), /COMMIT BLOCKED|leaks found|commits scanned/);
+  });
+});
+
 describe("install-hooks.sh", () => {
   function hooksPath(ctx) {
     const result = run("git", ["config", "--get", "core.hooksPath"], ctx);
@@ -307,6 +403,16 @@ describe("install-hooks.sh", () => {
     const result = run("sh", [installScript], ctx);
     assert.equal(result.status, 0, output(result));
     assert.equal(hooksPath(ctx), "githooks");
+    assert.match(result.stdout, /Hooks installed \(core\.hooksPath=githooks\); gitleaks \d+\.\d+\.\d+ detected\./);
+  });
+
+  it("fails (and says nothing was installed) when .git is not a usable repository", async () => {
+    const dir = await makeTempDir("broken-git");
+    await mkdir(join(dir, ".git"));
+    const ctx = { cwd: dir, env: hermeticEnv(dir) };
+    const result = run("sh", [installScript], ctx);
+    assert.notEqual(result.status, 0, output(result));
+    assert.doesNotMatch(output(result), /Hooks installed/);
   });
 
   it("installs from a git worktree where .git is a file", async () => {
@@ -328,7 +434,7 @@ describe("install-hooks.sh", () => {
     const ctx = { cwd: repo.dir, env: { ...repo.ctx.env, PATH: binDir } };
     const result = run(join(binDir, "sh"), [installScript], ctx);
     assert.notEqual(result.status, 0, output(result));
-    assert.match(output(result), /gitleaks is not on PATH\. Install it before installing hooks/);
+    assert.match(result.stderr, /gitleaks is not on PATH\. Install it before installing hooks/);
     assert.equal(hooksPath(ctx), null);
   });
 
@@ -340,6 +446,18 @@ describe("install-hooks.sh", () => {
     const result = run(join(binDir, "sh"), [installScript], ctx);
     assert.equal(result.status, 0, output(result));
     assert.match(output(result), /CI detected; skipping git hooks install/);
+    assert.equal(hooksPath(ctx), null);
+  });
+
+  it("CI=false is not CI: without gitleaks it fails with the install message and sets nothing", async () => {
+    const repo = await makeRepo("install-ci-false");
+    await commitFile(repo, "readme.txt", "hello\n", "init");
+    const binDir = await pathWithoutGitleaks(["cat"]);
+    const ctx = { cwd: repo.dir, env: { ...repo.ctx.env, PATH: binDir, CI: "false" } };
+    const result = run(join(binDir, "sh"), [installScript], ctx);
+    assert.equal(result.status, 1, output(result));
+    assert.match(result.stderr, /gitleaks is not on PATH\. Install it before installing hooks/);
+    assert.doesNotMatch(output(result), /CI detected/);
     assert.equal(hooksPath(ctx), null);
   });
 

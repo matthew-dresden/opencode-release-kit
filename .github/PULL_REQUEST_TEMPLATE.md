@@ -1,6 +1,6 @@
 <!--
 PR title: conventional commit, e.g. `feat(gate): add the verdict check`
-(types: feat fix perf docs test chore refactor ci build style revert; `!` for breaking).
+(types: feat fix chore docs style refactor test perf build ci revert release meta module; `!` for breaking).
 Open PRs as drafts first. One PR at a time.
 -->
 

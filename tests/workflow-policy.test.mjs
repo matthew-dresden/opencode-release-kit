@@ -1,511 +1,871 @@
-// Policy tests for the repository's own workflows and governance files.
+// Workflow rules of scripts/workflow-policy.mjs.
 //
-// Two layers:
-//   1. Positive: every real file under .github/workflows (the file list is
-//      discovered, so a new workflow is covered automatically) must satisfy
-//      every workflow rule, and the repository-level checks (required files,
-//      dependabot, CODEOWNERS) must report nothing.
-//   2. Negative: deliberately bad fixtures are fed to the same checker
-//      functions and must produce the specific violation. This is what proves
-//      each rule can actually fail.
+// Positive: every real workflow file (discovered, so a new workflow is covered
+// automatically) satisfies every rule. Negative: deliberately bad fixtures are
+// fed to the same checker and must produce the specific violation, so each
+// rule is proven able to fail. Allowed variants pin what must NOT be flagged.
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 
+import { checkAction, checkWorkflow, listWorkflowFiles } from "../scripts/workflow-policy.mjs";
 import {
-  GOVERNANCE_FILES,
-  REQUIRED_WORKFLOWS,
-  checkCodeowners,
-  checkDependabot,
-  checkRepository,
-  checkWorkflow,
-  listWorkflowFiles,
-} from "../scripts/workflow-policy.mjs";
+  REPO_ROOT,
+  SHA,
+  cleanupScratch,
+  compositeAction,
+  joinSteps,
+  runScript,
+  withScript,
+  workflow,
+} from "./helpers/fixtures.mjs";
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SHA = "0123456789abcdef0123456789abcdef01234567";
-const created = [];
+after(cleanupScratch);
 
-after(() => {
-  for (const dir of created) rmSync(dir, { recursive: true, force: true });
+const rulesOf = (text, file = "fixture.yml") => checkWorkflow(file, text).map((v) => v.rule);
+
+function assertViolation(violations, rule, detail) {
+  const hit = violations.find((v) => v.rule === rule);
+  assert.ok(hit, `expected ${rule}, got ${JSON.stringify(violations)}`);
+  if (detail !== undefined) assert.ok(hit.message.includes(detail), `message "${hit.message}" must include "${detail}"`);
+  return hit;
+}
+
+describe("positive: the real workflows satisfy every rule", () => {
+  const files = listWorkflowFiles(REPO_ROOT);
+
+  it("discovers the workflow files", () => {
+    assert.deepEqual(files, ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml"]);
+  });
+
+  for (const file of files) {
+    it(`${file} has no violations`, () => {
+      const text = readFileSync(path.join(REPO_ROOT, ".github", "workflows", file), "utf8");
+      assert.deepEqual(checkWorkflow(file, text), []);
+    });
+  }
 });
 
-// A workflow that satisfies every rule; negative fixtures mutate one aspect.
-function goodWorkflow(overrides = {}) {
-  const { jobs, trigger = "pull_request:", topPermissions = "permissions: {}", stepExtra = "" } = overrides;
-  return `name: fixture
-on:
-  ${trigger}
-${topPermissions}
-jobs:
-${
-  jobs ??
-  `  build:
+describe("the known-good fixture", () => {
+  it("has no violations (guards the fixtures themselves)", () => {
+    assert.deepEqual(checkWorkflow("fixture.yml", workflow()), []);
+  });
+
+  it("violations carry the file name they were found in", () => {
+    const [violation] = checkWorkflow("some.yml", workflow({ checkoutUses: "actions/checkout@v7" }));
+    assert.equal(violation.file, "some.yml");
+  });
+});
+
+describe("unpinned-action", () => {
+  const bad = [
+    ["tag", "actions/checkout@v7"],
+    ["branch", "actions/checkout@main"],
+    ["no ref", "actions/checkout"],
+    ["short 39-hex", SHA.slice(1)],
+    ["41-hex", `${SHA}a`],
+    ["uppercase hex", SHA.toUpperCase()],
+    ["a non-hex character", `${SHA.slice(0, -1)}g`],
+    ["sha256: prefix with 63 hex", `sha256:${"a".repeat(63)}`],
+  ];
+  for (const [name, ref] of bad) {
+    const value = ref.includes("/") || ref === "actions/checkout" ? ref : `actions/checkout@${ref}`;
+    it(`rejects ${name} (${value})`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ checkoutUses: `"${value}"` }));
+      assert.deepEqual(violations.map((v) => v.rule), ["unpinned-action"]);
+      assertViolation(violations, "unpinned-action", value);
+    });
+  }
+
+  const malformed = [
+    ["no owner", `@${SHA}`],
+    ["empty owner", `/repo@${SHA}`],
+    ["empty repo", `owner/@${SHA}`],
+    ["no slash", `owner@${SHA}`],
+    ["two ats", `a/b@c@${SHA}`],
+    ["whitespace in the name", `a b/c@${SHA}`],
+  ];
+  for (const [name, value] of malformed) {
+    it(`rejects a ${name} pin (${value})`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ checkoutUses: `"${value}"`, checkoutWith: "" }));
+      assert.ok(violations.some((v) => v.rule === "unpinned-action"), JSON.stringify(violations));
+    });
+  }
+
+  const docker = [
+    ["a tag", "docker://alpine:3.20"],
+    ["a 63-hex digest", `docker://alpine@sha256:${"a".repeat(63)}`],
+    ["a 65-hex digest", `docker://alpine@sha256:${"a".repeat(65)}`],
+    ["an uppercase digest", `docker://alpine@sha256:${"A".repeat(64)}`],
+    ["a sha1 digest", `docker://alpine@sha1:${"a".repeat(40)}`],
+  ];
+  for (const [name, value] of docker) {
+    it(`rejects docker image by ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ checkoutUses: `"${value}"`, checkoutWith: "" }));
+      assert.deepEqual(violations.map((v) => v.rule), ["unpinned-action"]);
+    });
+  }
+
+  const acceptedNames = ["9owner/repo9", "own_er/re_po", "own.er/re.po", "own-er/re-po", "Owner/Repo", "a/b/c/d"];
+  for (const name of acceptedNames) {
+    it(`accepts the pinned reference ${name}@sha with every allowed name character`, () => {
+      assert.deepEqual(rulesOf(workflow({ checkoutUses: `"${name}@${SHA}" # v1`, checkoutWith: "" })), []);
+    });
+  }
+
+  const stillUnpinned = [
+    ["a second @ inside the path", `a/b/c@d@${SHA}`],
+    ["an empty path after the slash", `a/b/@${SHA}`],
+    ["docker with an empty image name", `docker://@sha256:${"a".repeat(64)}`],
+    ["a colon in the owner", `own:er/repo@${SHA}`],
+    ["a question mark in the owner", `own?er/repo@${SHA}`],
+    ["an equals sign in the owner", `own=er/repo@${SHA}`],
+  ];
+  for (const [name, value] of stillUnpinned) {
+    it(`rejects ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ checkoutUses: `"${value}"`, checkoutWith: "" }));
+      assert.deepEqual(violations.map((v) => v.rule), ["unpinned-action"]);
+    });
+  }
+
+  it("accepts a docker digest using every hex character", () => {
+    const value = `docker://alpine@sha256:${"0123456789abcdef".repeat(4)}`;
+    assert.deepEqual(rulesOf(workflow({ checkoutUses: `"${value}"`, checkoutWith: "" })), []);
+  });
+
+  it("accepts a docker image pinned by a 64-hex digest without a version comment", () => {
+    const value = `docker://alpine@sha256:${"a".repeat(64)}`;
+    assert.deepEqual(rulesOf(workflow({ checkoutUses: `"${value}"`, checkoutWith: "" })), []);
+  });
+
+  it("accepts a local action without a SHA or a comment", () => {
+    assert.deepEqual(rulesOf(workflow({ checkoutUses: "./actions/local", checkoutWith: "" })), []);
+  });
+
+  it("accepts an action path below the repo (owner/repo/path@sha)", () => {
+    assert.deepEqual(rulesOf(workflow({ checkoutUses: `github/codeql-action/init@${SHA} # v4.1.0`, checkoutWith: "" })), []);
+  });
+
+  it("checks a reusable-workflow job `uses:`", () => {
+    const text = workflow({ steps: "" }).replace(
+      "jobs:",
+      "jobs:\n  call:\n    permissions:\n      contents: read\n    uses: owner/repo/.github/workflows/x.yml@main",
+    );
+    assertViolation(checkWorkflow("fixture.yml", text), "unpinned-action", "owner/repo/.github/workflows/x.yml@main");
+  });
+
+  const reusable = (comment, extra = "") =>
+    workflow().replace(
+      "jobs:",
+      `jobs:\n  call:\n    permissions:\n      contents: read\n    uses: owner/repo/.github/workflows/x.yml@${SHA}${comment}${extra}`,
+    );
+
+  it("accepts a SHA-pinned reusable-workflow job that carries its version comment", () => {
+    assert.deepEqual(rulesOf(reusable(" # v1.2.3")), []);
+  });
+
+  it("labels a reusable-workflow job finding with the job", () => {
+    const violations = checkWorkflow("fixture.yml", reusable(""));
+    assertViolation(violations, "missing-version-comment", 'job "call"');
+  });
+
+  it("does not treat a reusable job's with.script as a script of this workflow", () => {
+    const text = reusable(" # v1.2.3", "\n    with:\n      script: ${{ github.event.issue.title }}");
+    assert.deepEqual(rulesOf(text), []);
+  });
+
+  it("checks every step of every job", () => {
+    const second = `  second:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@${SHA} # v1.2.3
-      - name: say
-        shell: bash
-        run: echo hello
-${stepExtra}`
-}`;
-}
-
-function rulesOf(text, file = "fixture.yml") {
-  return checkWorkflow(file, text).map((violation) => violation.rule);
-}
-
-describe("positive: the real repository satisfies the policy", () => {
-  const files = listWorkflowFiles(repoRoot);
-
-  it("discovers every required workflow file", () => {
-    assert.ok(files.length >= REQUIRED_WORKFLOWS.length, `found only ${files.join(", ")}`);
-    for (const required of REQUIRED_WORKFLOWS) {
-      assert.ok(files.includes(required), `${required} must exist under .github/workflows`);
-    }
+      - uses: "actions/checkout@v9"
+        with:
+          persist-credentials: false
+`;
+    const violations = checkWorkflow("fixture.yml", `${workflow()}${second}`);
+    assert.deepEqual(violations.map((v) => v.rule), ["unpinned-action"]);
+    assert.ok(violations[0].message.includes('"second"'), violations[0].message);
   });
-
-  for (const file of files) {
-    it(`${file} has no workflow-policy violations`, () => {
-      const text = readFileSync(path.join(repoRoot, ".github", "workflows", file), "utf8");
-      assert.deepEqual(checkWorkflow(file, text), []);
-    });
-  }
-
-  it("the repository-level checks report nothing", () => {
-    assert.deepEqual(checkRepository(repoRoot), []);
-  });
-
-  it("dependabot.yml covers github-actions and npm", () => {
-    const text = readFileSync(path.join(repoRoot, ".github", "dependabot.yml"), "utf8");
-    assert.deepEqual(checkDependabot(text), []);
-  });
-
-  it("CODEOWNERS covers * and the critical paths", () => {
-    const text = readFileSync(path.join(repoRoot, ".github", "CODEOWNERS"), "utf8");
-    assert.deepEqual(checkCodeowners(text), []);
-  });
-
-  for (const file of GOVERNANCE_FILES) {
-    it(`${file} exists and is non-empty`, () => {
-      assert.ok(readFileSync(path.join(repoRoot, file), "utf8").trim().length > 0);
-    });
-  }
 });
 
-describe("negative: the checker rejects bad workflows with the specific rule", () => {
-  it("accepts the known-good fixture (guards the fixtures themselves)", () => {
-    assert.deepEqual(rulesOf(goodWorkflow()), []);
-  });
-
-  const cases = [
-    {
-      name: "tag-pinned action",
-      text: goodWorkflow().replace(`actions/checkout@${SHA} # v1.2.3`, "actions/checkout@v7"),
-      rule: "unpinned-action",
-      detail: "actions/checkout@v7",
-    },
-    {
-      name: "branch-pinned action",
-      text: goodWorkflow().replace(`actions/checkout@${SHA} # v1.2.3`, "actions/checkout@main"),
-      rule: "unpinned-action",
-      detail: "actions/checkout@main",
-    },
-    {
-      name: "39-hex ref is not a full SHA",
-      text: goodWorkflow().replace(SHA, SHA.slice(1)),
-      rule: "unpinned-action",
-      detail: SHA.slice(1),
-    },
-    {
-      name: "uses without any ref",
-      text: goodWorkflow().replace(`actions/checkout@${SHA} # v1.2.3`, "actions/checkout"),
-      rule: "unpinned-action",
-      detail: "actions/checkout",
-    },
-    {
-      name: "docker image by tag",
-      text: goodWorkflow().replace(`actions/checkout@${SHA} # v1.2.3`, "docker://alpine:3.20"),
-      rule: "unpinned-action",
-      detail: "docker://alpine:3.20",
-    },
-    {
-      name: "SHA pin without a trailing version comment",
-      text: goodWorkflow().replace(" # v1.2.3", ""),
-      rule: "missing-version-comment",
-      detail: "actions/checkout",
-    },
-    {
-      name: "run step without shell",
-      text: goodWorkflow().replace("        shell: bash\n", ""),
-      rule: "missing-shell",
-      detail: "say",
-    },
-    {
-      name: "run step with shell sh",
-      text: goodWorkflow().replace("shell: bash", "shell: sh"),
-      rule: "missing-shell",
-      detail: "say",
-    },
-    {
-      name: "no permissions anywhere",
-      text: goodWorkflow({ topPermissions: "" }).replace("    permissions:\n      contents: read\n", ""),
-      rule: "missing-permissions",
-      detail: "build",
-    },
-    {
-      name: "write permission at workflow top-level",
-      text: goodWorkflow({ topPermissions: "permissions:\n  contents: write" }),
-      rule: "top-level-write-permission",
-      detail: "contents",
-    },
-    {
-      name: "write-all at workflow top-level",
-      text: goodWorkflow({ topPermissions: "permissions: write-all" }),
-      rule: "top-level-write-permission",
-      detail: "write-all",
-    },
-    {
-      name: "github.event expression inside a run script",
-      text: goodWorkflow({
-        stepExtra: `      - name: unsafe
-        shell: bash
-        run: echo "\${{ github.event.pull_request.title }}"
-`,
-      }),
-      rule: "event-interpolation-in-run",
-      detail: "github.event.pull_request.title",
-    },
-    {
-      name: "github.head_ref inside a run script",
-      text: goodWorkflow({
-        stepExtra: `      - name: unsafe
-        shell: bash
-        run: git checkout \${{ github.head_ref }}
-`,
-      }),
-      rule: "event-interpolation-in-run",
-      detail: "github.head_ref",
-    },
-    {
-      name: "github.event expression inside a multi-line run script",
-      text: goodWorkflow({
-        stepExtra: `      - name: unsafe
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "\${{ github.event.head_commit.message }}"
-`,
-      }),
-      rule: "event-interpolation-in-run",
-      detail: "github.event.head_commit.message",
-    },
-    {
-      name: "github.event expression inside a github-script body",
-      text: goodWorkflow({
-        stepExtra: `      - uses: actions/github-script@${SHA} # v7.0.0
-        with:
-          script: console.log("\${{ github.event.issue.title }}")
-`,
-      }),
-      rule: "event-interpolation-in-run",
-      detail: "github.event.issue.title",
-    },
-    {
-      name: "pull_request_target checking out the PR head sha",
-      text: goodWorkflow({
-        trigger: "pull_request_target:",
-        stepExtra: `      - uses: actions/checkout@${SHA} # v1.2.3
-        with:
-          ref: \${{ github.event.pull_request.head.sha }}
-`,
-      }),
-      rule: "pull-request-target-checkout",
-      detail: "github.event.pull_request.head.sha",
-    },
-    {
-      name: "pull_request_target checking out github.head_ref",
-      text: goodWorkflow({
-        trigger: "pull_request_target:",
-        stepExtra: `      - uses: actions/checkout@${SHA} # v1.2.3
-        with:
-          ref: \${{ github.head_ref }}
-`,
-      }),
-      rule: "pull-request-target-checkout",
-      detail: "github.head_ref",
-    },
-    {
-      name: "pull_request_target checking out refs/pull/*/merge",
-      text: goodWorkflow({
-        trigger: "pull_request_target:",
-        stepExtra: `      - uses: actions/checkout@${SHA} # v1.2.3
-        with:
-          ref: refs/pull/\${{ github.event.number }}/merge
-`,
-      }),
-      rule: "pull-request-target-checkout",
-      detail: "refs/pull/",
-    },
+describe("missing-version-comment", () => {
+  const bad = [
+    ["no comment", ""],
+    ["# pinned", " # pinned"],
+    ["# fixes #123", " # fixes #123"],
+    ["# v with no digits", " # v"],
+    ["a version without the v", " # 1.2.3"],
+    ["# v1.x", " # v1.x"],
+    ["# version 1", " # version 1"],
+    ["a version that is not at the start", " # see v1.2.3"],
+    ["a dangling dot", " # v1."],
+    ["a dangling pre-release dash", " # v1.2.3-"],
   ];
-
-  for (const { name, text, rule, detail } of cases) {
-    it(`${name} -> ${rule}`, () => {
-      const violations = checkWorkflow("fixture.yml", text);
-      const hit = violations.find((violation) => violation.rule === rule);
-      assert.ok(hit, `expected ${rule}, got ${JSON.stringify(violations)}`);
-      assert.ok(hit.message.includes(detail), `message "${hit.message}" must name "${detail}"`);
-      assert.equal(hit.file, "fixture.yml");
+  for (const [name, comment] of bad) {
+    it(`flags a SHA pin with ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ checkoutUses: `actions/checkout@${SHA}${comment}` }));
+      assert.deepEqual(violations.map((v) => v.rule), ["missing-version-comment"]);
+      assertViolation(violations, "missing-version-comment", `actions/checkout@${SHA}`);
     });
   }
+
+  const good = ["# v1", "# v1.2", "# v1.2.3", "# v4.39.5 (security fix)", "# v1.2.3-rc.1", "#v2.0.0", "# v10", "# v1.22.333", "# v1.2.3+build5"];
+  for (const comment of good) {
+    it(`accepts ${comment}`, () => {
+      assert.deepEqual(rulesOf(workflow({ checkoutUses: `actions/checkout@${SHA} ${comment}` })), []);
+    });
+  }
+
+  it("flags a quoted uses value without a comment", () => {
+    const text = workflow({ checkoutUses: `"actions/checkout@${SHA}"` });
+    assert.deepEqual(rulesOf(text), ["missing-version-comment"]);
+  });
+
+  it("flags a single-quoted uses value without a comment", () => {
+    const text = workflow({ checkoutUses: `'actions/checkout@${SHA}'` });
+    assert.deepEqual(rulesOf(text), ["missing-version-comment"]);
+  });
+
+  it("accepts a quoted uses value with a comment", () => {
+    const text = workflow({ checkoutUses: `"actions/checkout@${SHA}" # v1.2.3` });
+    assert.deepEqual(rulesOf(text), []);
+  });
+
+  it("flags a name-then-uses step (no dash before uses) without a comment", () => {
+    const text = workflow({
+      checkout: `- name: Checkout\n        uses: actions/checkout@${SHA}\n        with:\n          persist-credentials: false`,
+    });
+    assert.deepEqual(rulesOf(text), ["missing-version-comment"]);
+  });
+
+  it("accepts a name-then-uses step with a comment", () => {
+    const text = workflow({
+      checkout: `- name: Checkout\n        uses: actions/checkout@${SHA} # v1.2.3\n        with:\n          persist-credentials: false`,
+    });
+    assert.deepEqual(rulesOf(text), []);
+  });
+
+  it("flags a flow-style step without a comment on the value", () => {
+    const text = workflow({ checkout: `- {uses: "actions/checkout@${SHA}", with: {persist-credentials: false}}` });
+    assert.deepEqual(rulesOf(text), ["missing-version-comment"]);
+  });
+
+  it("flags a SHA-pinned reusable-workflow job without a comment", () => {
+    const text = workflow().replace(
+      "jobs:",
+      `jobs:\n  call:\n    permissions:\n      contents: read\n    uses: owner/repo/.github/workflows/x.yml@${SHA}`,
+    );
+    assertViolation(checkWorkflow("fixture.yml", text), "missing-version-comment", "x.yml");
+  });
+
+  it("does not demand a comment on a local action", () => {
+    assert.deepEqual(rulesOf(workflow({ checkoutUses: "./actions/local", checkoutWith: "" })), []);
+  });
+});
+
+describe("missing-shell", () => {
+  const bad = [
+    ["no shell", null],
+    ["sh", "sh"],
+    ["pwsh", "pwsh"],
+    ["bash -e {0} (drops pipefail)", "bash -e {0}"],
+    ["python", "python"],
+  ];
+  for (const [name, shell] of bad) {
+    it(`flags a run step with ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ runStep: runScript("echo hi", { name: "say", shell }) }));
+      assert.deepEqual(violations.map((v) => v.rule), ["missing-shell"]);
+      assertViolation(violations, "missing-shell", '"say"');
+    });
+  }
+
+  it("flags a run step with a defaults.run.shell only (explicit per-step shell is required)", () => {
+    const text = workflow({ jobExtra: "defaults:\n      run:\n        shell: bash", runStep: runScript("echo hi", { shell: null }) });
+    assert.deepEqual(rulesOf(text), ["missing-shell"]);
+  });
+
+  it("labels an unnamed step by its position", () => {
+    const text = workflow({ runStep: "- run: echo hi" });
+    assertViolation(checkWorkflow("fixture.yml", text), "missing-shell", "#2");
+  });
+
+  it("does not flag steps without a run script", () => {
+    assert.deepEqual(rulesOf(workflow({ steps: `- uses: ./actions/local\n        name: x` })), []);
+  });
+});
+
+describe("permissions", () => {
+  it("flags a job with no permissions when the workflow declares none", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ top: "", jobPermissions: "" }));
+    assert.deepEqual(violations.map((v) => v.rule), ["missing-permissions"]);
+    assertViolation(violations, "missing-permissions", '"build"');
+  });
+
+  it("names only the job that lacks permissions", () => {
+    const second = `  other:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+        shell: bash
+`;
+    const violations = checkWorkflow("fixture.yml", `${workflow({ top: "" })}${second}`);
+    assert.deepEqual(violations.map((v) => v.rule), ["missing-permissions"]);
+    assert.ok(violations[0].message.includes('"other"') && !violations[0].message.includes('"build"'), violations[0].message);
+  });
+
+  it("flags a write scope at the workflow top level, naming the scope", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ top: "permissions:\n  contents: write" }));
+    assert.deepEqual(violations.map((v) => v.rule), ["top-level-write-permission"]);
+    assertViolation(violations, "top-level-write-permission", "contents");
+  });
+
+  it("reports exactly the write scopes at the top level", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ top: "permissions:\n  contents: read\n  issues: write\n  checks: write" }));
+    assert.deepEqual(violations.map((v) => v.rule), ["top-level-write-permission", "top-level-write-permission"]);
+    assert.ok(violations[0].message.includes("issues") && violations[1].message.includes("checks"));
+  });
+
+  it("flags write-all at the workflow top level", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ top: "permissions: write-all" }));
+    assert.deepEqual(violations.map((v) => v.rule), ["top-level-write-permission"]);
+    assertViolation(violations, "top-level-write-permission", "write-all");
+  });
+
+  it("flags write-all at job level with the write-all-permission rule", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ jobPermissions: "permissions: write-all" }));
+    assert.deepEqual(violations.map((v) => v.rule), ["write-all-permission"]);
+    assertViolation(violations, "write-all-permission", '"build"');
+  });
+
+  it("allows write scopes at job level", () => {
+    assert.deepEqual(rulesOf(workflow({ jobPermissions: "permissions:\n      contents: write\n      security-events: write" })), []);
+  });
 
   const allowed = [
-    {
-      name: "a local composite action (no SHA possible)",
-      text: goodWorkflow().replace(`actions/checkout@${SHA} # v1.2.3`, "./actions/local"),
-    },
-    {
-      name: "a docker image pinned by digest",
-      text: goodWorkflow().replace(
-        `actions/checkout@${SHA} # v1.2.3`,
-        `docker://alpine@sha256:${"a".repeat(64)}`,
-      ),
-    },
-    {
-      name: "github.event passed through env (the safe pattern)",
-      text: goodWorkflow({
-        stepExtra: `      - name: safe
-        shell: bash
-        env:
-          PR_TITLE: \${{ github.event.pull_request.title }}
-        run: echo "$PR_TITLE"
-`,
-      }),
-    },
-    {
-      name: "github.event.number in a concurrency group",
-      text: goodWorkflow().replace("jobs:", "concurrency:\n  group: g-${{ github.event.pull_request.number }}\njobs:"),
-    },
-    {
-      name: "pull_request_target that checks out the base (no ref)",
-      text: goodWorkflow({ trigger: "pull_request_target:" }),
-    },
-    {
-      name: "top-level permissions with read scopes only",
-      text: goodWorkflow({ topPermissions: "permissions:\n  contents: read" }).replace(
-        "    permissions:\n      contents: read\n",
-        "",
-      ),
-    },
-    {
-      name: "per-job permissions with no top-level block",
-      text: goodWorkflow({ topPermissions: "" }),
-    },
+    ["contents: none", { jobPermissions: "permissions:\n      contents: none" }],
+    ["empty job permissions", { jobPermissions: "permissions: {}" }],
+    ["top-level read-all and no job block", { top: "permissions: read-all", jobPermissions: "" }],
+    ["top-level read scopes and no job block", { top: "permissions:\n  contents: read", jobPermissions: "" }],
+    ["top-level empty block and no job block", { top: "permissions: {}", jobPermissions: "" }],
+    ["per-job permissions and no top-level block", { top: "" }],
   ];
-
-  for (const { name, text } of allowed) {
+  for (const [name, options] of allowed) {
     it(`allows ${name}`, () => {
-      assert.deepEqual(checkWorkflow("fixture.yml", text), []);
+      assert.deepEqual(rulesOf(workflow(options)), []);
     });
   }
-
-  it("reports a reusable-workflow job `uses:` that is not SHA-pinned", () => {
-    const text = goodWorkflow({
-      jobs: `  call:
-    permissions:
-      contents: read
-    uses: owner/repo/.github/workflows/x.yml@main
-`,
-    });
-    assert.deepEqual(rulesOf(text), ["unpinned-action"]);
-  });
-
-  it("fails loudly on workflow text that is not valid YAML", () => {
-    assert.throws(() => checkWorkflow("broken.yml", "jobs: [unclosed"), /broken\.yml/);
-  });
-
-  it("fails loudly on a workflow with no jobs mapping", () => {
-    assert.throws(() => checkWorkflow("empty.yml", "name: nothing\n"), /empty\.yml.*jobs/);
-  });
 });
 
-describe("negative: actionlint.yml must always report", () => {
-  const actionlintCases = [
-    {
-      name: "paths under pull_request",
-      text: goodWorkflow({ trigger: "pull_request:\n    paths:\n      - '.github/workflows/**'" }),
-    },
-    {
-      name: "paths-ignore under pull_request",
-      text: goodWorkflow({ trigger: "pull_request:\n    paths-ignore:\n      - 'docs/**'" }),
-    },
-    {
-      name: "paths under push",
-      text: goodWorkflow({ trigger: "push:\n    branches: [main]\n    paths:\n      - '.github/**'" }),
-    },
+describe("event-interpolation-in-run", () => {
+  const flagged = [
+    ["github.event field", "github.event.pull_request.title"],
+    ["mixed-case github.event", "GitHub.Event.Pull_Request.Title"],
+    ["bracket event", "github['event']['pull_request']['title']"],
+    ["double-quoted bracket event", 'github["event"].issue.title'],
+    ["spaced bracket event", "github[ 'event' ].issue.title"],
+    ["bracket head_ref", "github['head_ref']"],
+    ["dynamic bracket index", "github[format('{0}', 'event')].issue.title"],
+    ["toJSON(github.event)", "toJSON(github.event)"],
+    ["toJSON(github)", "toJSON(github)"],
+    ["bare github object", "github"],
+    ["bare github.event object", "github.event"],
+    ["github.head_ref", "github.head_ref"],
+    ["github.ref_name", "github.ref_name"],
+    ["github.ref", "github.ref"],
+    ["github.actor", "github.actor"],
+    ["github.triggering_actor", "github.triggering_actor"],
+    ["inputs field", "inputs.name"],
+    ["bracket inputs", "inputs['name']"],
+    ["bare inputs object", "inputs"],
+    ["toJSON(inputs)", "toJSON(inputs)"],
+    ["github.event.inputs", "github.event.inputs.name"],
+    ["a function wrapping an event field", "format('{0}', github.event.issue.title)"],
+    ["an unsafe field next to a safe one", "github.event_name == 'push' && github.ref_name"],
   ];
-
-  for (const { name, text } of actionlintCases) {
-    it(`actionlint.yml with ${name} -> actionlint-paths-filter`, () => {
-      assert.deepEqual(rulesOf(text, "actionlint.yml"), ["actionlint-paths-filter"]);
-    });
-
-    it(`the same trigger in ci.yml is not an actionlint violation (${name})`, () => {
-      assert.deepEqual(rulesOf(text, "ci.yml"), []);
+  for (const [name, expression] of flagged) {
+    it(`flags ${name}: \${{ ${expression} }}`, () => {
+      const text = workflow({ steps: runScript(`echo "\${{ ${expression} }}"`, { name: "unsafe" }) });
+      const violations = checkWorkflow("fixture.yml", text);
+      assert.deepEqual(violations.map((v) => v.rule), ["event-interpolation-in-run"]);
+      assertViolation(violations, "event-interpolation-in-run", expression);
     });
   }
 
-  it("actionlint.yml with no filters is clean", () => {
-    assert.deepEqual(rulesOf(goodWorkflow({ trigger: "pull_request:\n  push:\n    branches: [main]" }), "actionlint.yml"), []);
+  it("flags a multi-line expression and shows it on one line", () => {
+    const text = workflow({ steps: runScript("echo \"${{\n  github.event.issue.title\n}}\"", { name: "unsafe" }) });
+    const violations = checkWorkflow("fixture.yml", text);
+    assert.deepEqual(violations.map((v) => v.rule), ["event-interpolation-in-run"]);
+    assertViolation(violations, "event-interpolation-in-run", "${{ github.event.issue.title }}");
+  });
+
+  it("shows a multi-line expression with its inner whitespace collapsed to single spaces", () => {
+    const text = workflow({ steps: runScript("echo \"${{ github.event.issue.title ||\n      'x'   }}\"", { name: "unsafe" }) });
+    assertViolation(checkWorkflow("fixture.yml", text), "event-interpolation-in-run", "${{ github.event.issue.title || 'x' }}");
+  });
+
+  it("says which kind of script carried the expression", () => {
+    const run = checkWorkflow("fixture.yml", workflow({ steps: runScript('echo "${{ github.head_ref }}"') }));
+    assertViolation(run, "event-interpolation-in-run", "into a run script");
+    const script = checkWorkflow("fixture.yml", workflow({ steps: withScript(`owner/some-action@${SHA}`, "x(${{ github.head_ref }})") }));
+    assertViolation(script, "event-interpolation-in-run", "into a script input");
+  });
+
+  it("flags an expression on a later line of a multi-line script", () => {
+    const text = workflow({ steps: runScript("set -euo pipefail\necho start\necho \"${{ github.head_ref }}\"", { name: "unsafe" }) });
+    assert.deepEqual(rulesOf(text), ["event-interpolation-in-run"]);
+  });
+
+  it("reports one violation per unsafe expression and ignores the safe ones", () => {
+    const text = workflow({
+      steps: runScript("echo ${{ github.sha }} ${{ github.event.issue.title }} ${{ github.ref_name }} ${{ steps.x.outputs.y }}", { name: "unsafe" }),
+    });
+    const violations = checkWorkflow("fixture.yml", text);
+    assert.deepEqual(violations.map((v) => v.rule), ["event-interpolation-in-run", "event-interpolation-in-run"]);
+    assert.ok(violations[0].message.includes("github.event.issue.title"));
+    assert.ok(violations[1].message.includes("github.ref_name"));
+  });
+
+  it("flags with.script of a github-script step", () => {
+    const text = workflow({ steps: withScript(`actions/github-script@${SHA}`, 'console.log("${{ github.event.issue.title }}")') });
+    assertViolation(checkWorkflow("fixture.yml", text), "event-interpolation-in-run", "github.event.issue.title");
+  });
+
+  it("flags with.script of a mixed-case github-script reference", () => {
+    const text = workflow({ steps: withScript(`Actions/GitHub-Script@${SHA}`, 'console.log("${{ github.event.issue.title }}")') });
+    assertViolation(checkWorkflow("fixture.yml", text), "event-interpolation-in-run", "github.event.issue.title");
+  });
+
+  it("flags with.script of any other action (the input is executed as code)", () => {
+    const text = workflow({ steps: withScript(`owner/some-action@${SHA}`, 'run("${{ github.event.issue.title }}")') });
+    assertViolation(checkWorkflow("fixture.yml", text), "event-interpolation-in-run", "github.event.issue.title");
+  });
+
+  const allowed = [
+    "github.event_name",
+    "github.sha",
+    "github.repository",
+    "github.run_id",
+    "github.reference",
+    "runner.temp",
+    "matrix.os",
+    "needs.build.outputs.value",
+    // steps.*.outputs and env.* are intermediate values: their provenance is
+    // decided by the earlier step that produced them, which this same rule
+    // already polices. Flagging them would force pointless indirection.
+    "steps.build.outputs.value",
+    "env.FOO",
+    // names that merely end with, or start with, a flagged word
+    "steps.x.outputs.mygithub",
+    "steps.pregithub.event.x",
+    "steps.pregithub.ref",
+    "steps.preinputs.outputs.x",
+    "steps.inputs_x.outputs.y",
+    "format('{0}', env.githubfoo)",
+    "github.ref_protected",
+    "github.actor_id",
+  ];
+  for (const expression of allowed) {
+    it(`allows \${{ ${expression} }} in a run script`, () => {
+      assert.deepEqual(rulesOf(workflow({ steps: runScript(`echo "\${{ ${expression} }}"`) })), []);
+    });
+  }
+
+  it("allows an untrusted value passed through env: (the safe pattern)", () => {
+    const step = `- name: safe\n        shell: bash\n        env:\n          PR_TITLE: \${{ github.event.pull_request.title }}\n          REF: \${{ github.head_ref }}\n          WHO: \${{ inputs.who }}\n        run: echo "$PR_TITLE $REF $WHO"`;
+    assert.deepEqual(rulesOf(workflow({ steps: step })), []);
+  });
+
+  it("allows github.event in non-script fields (concurrency, if, with)", () => {
+    const text = workflow({ jobExtra: "if: github.event.pull_request.user.login != 'x'" }).replace(
+      "jobs:",
+      "concurrency:\n  group: g-${{ github.event.pull_request.number }}\njobs:",
+    );
+    assert.deepEqual(rulesOf(text), []);
+  });
+
+  it("allows with.script content that has no untrusted expression", () => {
+    const text = workflow({ steps: withScript(`actions/github-script@${SHA}`, "core.info('hello ${{ github.sha }}')") });
+    assert.deepEqual(rulesOf(text), []);
   });
 });
 
-describe("negative: dependabot and CODEOWNERS checks", () => {
-  const dependabot = (ecosystems) =>
-    `version: 2\nupdates:\n${ecosystems.map((e) => `  - package-ecosystem: "${e}"\n    directory: "/"\n    schedule:\n      interval: weekly\n`).join("")}`;
+describe("pull-request-target-checkout", () => {
+  const triggers = [
+    ["pull_request_target (mapping)", "on:\n  pull_request_target:"],
+    ["pull_request_target (string)", "on: pull_request_target"],
+    ["pull_request_target (array)", "on: [push, pull_request_target]"],
+    ["workflow_run (mapping)", "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]"],
+    ["workflow_run (string)", "on: workflow_run"],
+  ];
+  const refs = [
+    ["PR head sha", "${{ github.event.pull_request.head.sha }}"],
+    ["PR head ref", "${{ github.event.pull_request.head.ref }}"],
+    ["PR merge commit", "${{ github.event.pull_request.merge_commit_sha }}"],
+    ["github.head_ref", "${{ github.head_ref }}"],
+    ["a bracket-form head sha", "${{ github['event']['pull_request']['head']['sha'] }}"],
+    ["a double-quoted bracket-form head sha", '${{ github["event"]["pull_request"]["head"]["sha"] }}'],
+    ["a spaced bracket-form head sha", "${{ github[ 'event' ][ 'pull_request' ][ 'head' ][ 'sha' ] }}"],
+    ["an upper-case head sha", "${{ GITHUB.EVENT.PULL_REQUEST.HEAD.SHA }}"],
+    ["refs/pull merge ref", "refs/pull/${{ github.event.number }}/merge"],
+    ["a literal refs/pull head ref", "refs/pull/123/head"],
+    ["workflow_run head_sha", "${{ github.event.workflow_run.head_sha }}"],
+    ["workflow_run head_branch", "${{ github.event.workflow_run.head_branch }}"],
+  ];
+  for (const [triggerName, on] of triggers) {
+    for (const [refName, ref] of refs) {
+      it(`flags ${triggerName} checking out ${refName}`, () => {
+        const quoted = ref.includes('"') ? `'${ref}'` : `"${ref}"`;
+        const text = workflow({ on, checkoutWith: `with:\n          persist-credentials: false\n          ref: ${quoted}` });
+        const violations = checkWorkflow("fixture.yml", text);
+        assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
+        assertViolation(violations, "pull-request-target-checkout", ref);
+      });
+    }
+  }
 
-  it("accepts github-actions + npm", () => {
-    assert.deepEqual(checkDependabot(dependabot(["github-actions", "npm"])), []);
-  });
-
-  for (const missing of ["github-actions", "npm"]) {
-    it(`reports ${missing} missing`, () => {
-      const present = ["github-actions", "npm"].filter((e) => e !== missing);
-      const violations = checkDependabot(dependabot(present));
-      assert.deepEqual(
-        violations.map((v) => v.rule),
-        ["dependabot-ecosystem"],
-      );
-      assert.ok(violations[0].message.includes(missing));
+  const repositories = [
+    ["PR head repo", "${{ github.event.pull_request.head.repo.full_name }}"],
+    ["workflow_run head_repository", "${{ github.event.workflow_run.head_repository.full_name }}"],
+  ];
+  for (const [name, repository] of repositories) {
+    it(`flags pull_request_target checking out the ${name}`, () => {
+      const text = workflow({
+        on: "on:\n  pull_request_target:",
+        checkoutWith: `with:\n          persist-credentials: false\n          repository: "${repository}"`,
+      });
+      const violations = checkWorkflow("fixture.yml", text);
+      assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
+      assertViolation(violations, "pull-request-target-checkout", repository);
     });
   }
 
-  it("reports an ecosystem declared for a directory other than /", () => {
-    const text = dependabot(["github-actions", "npm"]).replace(/directory: "\/"/, 'directory: "/sub"');
-    assert.deepEqual(
-      checkDependabot(text).map((v) => v.rule),
-      ["dependabot-ecosystem"],
-    );
+  it("flags a mixed-case actions/checkout reference", () => {
+    const text = workflow({
+      on: "on:\n  pull_request_target:",
+      checkoutUses: `Actions/Checkout@${SHA} # v1.2.3`,
+      checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.head_ref }}"',
+    });
+    assert.deepEqual(rulesOf(text), ["pull-request-target-checkout"]);
   });
 
-  const owners = (lines) => lines.join("\n") + "\n";
-
-  it("accepts a CODEOWNERS that covers * and the critical paths", () => {
-    assert.deepEqual(
-      checkCodeowners(owners(["* @a", "/.github/ @a", "/infra/ @a", "/actions/ @a"])),
-      [],
-    );
+  it("flags every offending checkout step", () => {
+    const bad = `- uses: actions/checkout@${SHA} # v1.2.3\n        with:\n          persist-credentials: false\n          ref: \${{ github.head_ref }}`;
+    const text = workflow({
+      on: "on:\n  pull_request_target:",
+      checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.head_ref }}"',
+      steps: bad,
+    });
+    assert.deepEqual(rulesOf(text), ["pull-request-target-checkout", "pull-request-target-checkout"]);
   });
 
-  it("accepts glob forms of the critical paths", () => {
-    assert.deepEqual(
-      checkCodeowners(owners(["* @a", ".github/** @a", "infra/** @a", "actions/** @a"])),
-      [],
-    );
-  });
-
-  it("reports a CODEOWNERS without a * rule", () => {
-    const rules = checkCodeowners(owners([".github/** @a", "infra/** @a", "actions/** @a"])).map((v) => v.rule);
-    assert.deepEqual(rules, ["codeowners-default"]);
-  });
-
-  it("reports a * rule with no owner", () => {
-    const rules = checkCodeowners(owners(["*", ".github/** @a", "infra/** @a", "actions/** @a"])).map((v) => v.rule);
-    assert.deepEqual(rules, ["codeowners-default"]);
-  });
-
-  for (const missing of [".github", "infra", "actions"]) {
-    it(`reports a missing explicit ${missing} line`, () => {
-      const lines = ["* @a", ".github/** @a", "infra/** @a", "actions/** @a"].filter((l) => !l.startsWith(missing));
-      const violations = checkCodeowners(owners(lines));
-      assert.deepEqual(
-        violations.map((v) => v.rule),
-        ["codeowners-critical-path"],
-      );
-      assert.ok(violations[0].message.includes(missing));
+  const allowed = [
+    ["pull_request_target checking out the base (no ref)", { on: "on:\n  pull_request_target:" }],
+    ["pull_request_target with a literal branch ref", { on: "on:\n  pull_request_target:", checkoutWith: "with:\n          persist-credentials: false\n          ref: main" }],
+    ["pull_request_target with the base sha", { on: "on:\n  pull_request_target:", checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.event.pull_request.base.sha }}"' }],
+    ["workflow_run with no ref", { on: "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]" }],
+    ["a pull_request workflow checking out the PR head", { on: "on:\n  pull_request:", checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.event.pull_request.head.sha }}"' }],
+    ["a push workflow checking out github.head_ref", { on: "on:\n  push:", checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.head_ref }}"' }],
+  ];
+  for (const [name, options] of allowed) {
+    it(`allows ${name}`, () => {
+      assert.deepEqual(rulesOf(workflow(options)), []);
     });
   }
 
-  it("ignores commented-out ownership lines", () => {
-    const rules = checkCodeowners(owners(["# * @a", ".github/** @a", "infra/** @a", "actions/** @a"])).map((v) => v.rule);
-    assert.deepEqual(rules, ["codeowners-default"]);
+  it("does not apply to a non-checkout step carrying a head ref", () => {
+    const text = workflow({
+      on: "on:\n  pull_request_target:",
+      steps: `- uses: ./actions/local\n        with:\n          ref: \${{ github.event.pull_request.head.sha }}`,
+    });
+    assert.deepEqual(rulesOf(text), []);
   });
 });
 
-describe("negative: checkRepository on a mutated copy of the repository", () => {
-  // The files checkRepository reads: copy exactly those into a scratch tree.
-  function scratchRepo() {
-    const dir = mkdtempSync(path.join(tmpdir(), "workflow-policy-"));
-    created.push(dir);
-    mkdirSync(path.join(dir, ".github", "workflows"), { recursive: true });
-    for (const file of readdirSync(path.join(repoRoot, ".github", "workflows"))) {
-      cpSync(path.join(repoRoot, ".github", "workflows", file), path.join(dir, ".github", "workflows", file));
-    }
-    for (const file of [...GOVERNANCE_FILES, ".github/dependabot.yml", ".github/CODEOWNERS"]) {
-      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
-      cpSync(path.join(repoRoot, file), path.join(dir, file));
-    }
-    return dir;
+describe("checkout-persist-credentials", () => {
+  const bad = [
+    ["no with block", ""],
+    ["a with block lacking the key", "with:\n          fetch-depth: 0"],
+    ["persist-credentials: true", "with:\n          persist-credentials: true"],
+    ["persist-credentials: 'true'", "with:\n          persist-credentials: 'true'"],
+    ["an expression", 'with:\n          persist-credentials: "${{ inputs.x }}"'],
+  ];
+  for (const [name, checkoutWith] of bad) {
+    it(`flags ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ checkoutWith }));
+      assert.deepEqual(violations.map((v) => v.rule), ["checkout-persist-credentials"]);
+      assertViolation(violations, "checkout-persist-credentials", "persist-credentials: false");
+    });
   }
 
-  it("the unmutated scratch copy is clean (guards the harness)", () => {
-    assert.deepEqual(checkRepository(scratchRepo()), []);
+  it("flags a mixed-case actions/checkout reference", () => {
+    assert.deepEqual(rulesOf(workflow({ checkoutUses: `Actions/Checkout@${SHA} # v1.2.3`, checkoutWith: "" })), ["checkout-persist-credentials"]);
   });
 
-  for (const required of REQUIRED_WORKFLOWS) {
-    it(`reports the missing required workflow ${required}`, () => {
-      const dir = scratchRepo();
-      rmSync(path.join(dir, ".github", "workflows", required));
-      const violations = checkRepository(dir);
-      assert.ok(
-        violations.some((v) => v.rule === "required-workflow" && v.message.includes(required)),
-        JSON.stringify(violations),
-      );
-    });
-  }
-
-  for (const file of GOVERNANCE_FILES) {
-    it(`reports the missing governance file ${file}`, () => {
-      const dir = scratchRepo();
-      rmSync(path.join(dir, file));
-      const violations = checkRepository(dir);
-      assert.ok(
-        violations.some((v) => v.rule === "governance-file" && v.message.includes(file)),
-        JSON.stringify(violations),
-      );
-    });
-
-    it(`reports the empty governance file ${file}`, () => {
-      const dir = scratchRepo();
-      writeFileSync(path.join(dir, file), "  \n");
-      const violations = checkRepository(dir);
-      assert.ok(
-        violations.some((v) => v.rule === "governance-file" && v.message.includes(file)),
-        JSON.stringify(violations),
-      );
-    });
-  }
-
-  it("reports an actionlint.yml that gained a paths filter", () => {
-    const dir = scratchRepo();
-    const file = path.join(dir, ".github", "workflows", "actionlint.yml");
-    writeFileSync(file, readFileSync(file, "utf8").replace("pull_request:", "pull_request:\n    paths:\n      - 'x/**'"));
-    const violations = checkRepository(dir);
-    assert.ok(violations.some((v) => v.rule === "actionlint-paths-filter"), JSON.stringify(violations));
+  it("accepts the boolean false", () => {
+    assert.deepEqual(rulesOf(workflow({ checkoutWith: "with:\n          persist-credentials: false" })), []);
   });
 
-  it("reports a violation in a newly added workflow file (the file list is discovered)", () => {
-    const dir = scratchRepo();
-    writeFileSync(path.join(dir, ".github", "workflows", "extra.yml"), goodWorkflow().replace(SHA, "main"));
-    const violations = checkRepository(dir);
-    assert.ok(
-      violations.some((v) => v.rule === "unpinned-action" && v.file === "extra.yml"),
-      JSON.stringify(violations),
+  it("accepts the string 'false' (action inputs are strings)", () => {
+    assert.deepEqual(rulesOf(workflow({ checkoutWith: "with:\n          persist-credentials: 'false'" })), []);
+  });
+
+  it("does not apply to other actions", () => {
+    assert.deepEqual(rulesOf(workflow({ checkoutUses: `actions/setup-node@${SHA} # v1.2.3`, checkoutWith: "" })), []);
+  });
+});
+
+describe("secrets-inherit", () => {
+  const call = (secrets) =>
+    workflow().replace(
+      "jobs:",
+      `jobs:\n  call:\n    permissions:\n      contents: read\n    uses: ./.github/workflows/x.yml\n    ${secrets}`,
     );
+
+  it("flags secrets: inherit on a reusable-workflow job", () => {
+    const violations = checkWorkflow("fixture.yml", call("secrets: inherit"));
+    assert.deepEqual(violations.map((v) => v.rule), ["secrets-inherit"]);
+    assertViolation(violations, "secrets-inherit", '"call"');
+  });
+
+  it("allows explicitly passed secrets", () => {
+    assert.deepEqual(rulesOf(call("secrets:\n      TOKEN: ${{ secrets.TOKEN }}")), []);
+  });
+
+  it("allows a reusable-workflow job with no secrets key", () => {
+    assert.deepEqual(rulesOf(call("")), []);
+  });
+});
+
+describe("non-github-hosted-runner", () => {
+  const bad = [
+    ["self-hosted", "self-hosted"],
+    ["a self-hosted label list", "[self-hosted, linux]"],
+    ["a hosted label next to self-hosted", "[ubuntu-latest, self-hosted]"],
+    ["a custom label", "my-runner"],
+    ["a runner group object", "{group: big, labels: [x]}"],
+    ["an expression", "${{ matrix.os }}"],
+    ["a bare os name", "ubuntu"],
+    ["a custom suffix", "ubuntu-latest-custom"],
+    ["an empty list", "[]"],
+    ["a hosted name embedded in a custom label", "my-ubuntu-latest"],
+    ["a dangling dash", "ubuntu-"],
+    ["a missing major version", "ubuntu-.04"],
+    ["a dangling dot", "ubuntu-22."],
+  ];
+  for (const [name, runsOn] of bad) {
+    it(`flags ${name} (${runsOn})`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ runsOn }));
+      assert.deepEqual(violations.map((v) => v.rule), ["non-github-hosted-runner"]);
+      assertViolation(violations, "non-github-hosted-runner", '"build"');
+    });
+  }
+
+  const good = [
+    "ubuntu-latest",
+    "ubuntu-24.04",
+    "ubuntu-22.04-arm",
+    "windows-latest",
+    "macos-14",
+    "macos-latest-xlarge",
+    "ubuntu-latest-large",
+    "macos-13-intel",
+    "windows-latest-arm64",
+    "Ubuntu-Latest",
+    "[ubuntu-latest]",
+    "[ubuntu-latest, macos-latest]",
+  ];
+  for (const runsOn of good) {
+    it(`allows ${runsOn}`, () => {
+      assert.deepEqual(rulesOf(workflow({ runsOn })), []);
+    });
+  }
+
+  it("skips a reusable-workflow job (no runs-on)", () => {
+    const text = workflow().replace("jobs:", "jobs:\n  call:\n    permissions:\n      contents: read\n    uses: ./.github/workflows/x.yml");
+    assert.deepEqual(rulesOf(text), []);
+  });
+});
+
+describe("curl-insecure", () => {
+  const bad = [
+    ["no hardening flags", "curl -fsSL https://example.invalid/x"],
+    ["only --proto", "curl --proto '=https' -fsSL https://example.invalid/x"],
+    ["only --tlsv1.2", "curl --tlsv1.2 -fsSL https://example.invalid/x"],
+    ["a wrong proto", "curl --proto '=http' --tlsv1.2 -fsSL http://example.invalid/x"],
+    ["a command substitution", "x=$(curl -fsSL https://example.invalid/x)"],
+    ["a pipeline", "echo a | curl -fsSL -d @- https://example.invalid/x"],
+    ["a later command", "cd /tmp && curl -fsSL https://example.invalid/x"],
+    ["a continuation line missing flags", "curl -fsSL \\\n  -o out https://example.invalid/x"],
+    ["a command after a semicolon", "cd /tmp; curl -fsSL https://example.invalid/x"],
+    ["a subshell", "(curl -fsSL https://example.invalid/x)"],
+    ["backticks", "x=`curl -fsSL https://example.invalid/x`"],
+    ["an environment prefix with a long name", "FOO_BAR=1 curl -fsSL https://example.invalid/x"],
+    ["an environment prefix with an empty value", "FOO= curl -fsSL https://example.invalid/x"],
+    ["an environment prefix followed by two spaces", "FOO=1  curl -fsSL https://example.invalid/x"],
+    ["an absolute path", "/usr/bin/curl -fsSL https://example.invalid/x"],
+    ["a bare curl", "curl"],
+    ["curl on a later line of the script", "echo start\ncurl -fsSL https://example.invalid/x"],
+    ["a misspelled --proto=https", "curl --proto=https --tlsv1.2 -fsSL https://example.invalid/x"],
+    ["a longer proto value", "curl --proto '=httpsx' --tlsv1.2 -fsSL https://example.invalid/x"],
+    ["a longer tls flag", "curl --proto '=https' --tlsv1.20 -fsSL https://example.invalid/x"],
+  ];
+  for (const [name, script] of bad) {
+    it(`flags curl with ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ steps: runScript(script, { name: "download" }) }));
+      assert.deepEqual(violations.map((v) => v.rule), ["curl-insecure"]);
+      assertViolation(violations, "curl-insecure", '"download"');
+    });
+  }
+
+  const good = [
+    ["both flags", "curl --proto '=https' --tlsv1.2 -fsSL https://example.invalid/x"],
+    ["double-quoted proto", 'curl --proto "=https" --tlsv1.2 -fsSL https://example.invalid/x'],
+    ["unquoted proto", "curl --proto =https --tlsv1.2 -fsSL https://example.invalid/x"],
+    ["tlsv1.3", "curl --proto '=https' --tlsv1.3 -fsSL https://example.invalid/x"],
+    ["flags on a continuation line", "curl -fsSL \\\n  --proto '=https' --tlsv1.2 \\\n  -o out https://example.invalid/x"],
+    ["no curl at all", "echo hello"],
+    ["curl as a word in text", "echo curl is great"],
+    ["a variable named like curl", "curlish=1"],
+    ["--proto at the very end of the command", "curl --tlsv1.2 -fsSL --proto '=https'"],
+    ["--tlsv1.2 at the very end of the command", "curl --proto '=https' -fsSL --tlsv1.2"],
+    ["two spaces after --proto", "curl --proto  '=https' --tlsv1.2 -fsSL https://example.invalid/x"],
+    ["a continuation right after the last flag", "curl --proto '=https' --tlsv1.2\\\n  -fsSL https://example.invalid/x"],
+    ["a continuation right after --proto", "curl --proto '=https'\\\n  --tlsv1.2 https://example.invalid/x"],
+    ["a word=value token that is not an assignment", "=1 curl -fsSL https://example.invalid/x"],
+    ["an assignment glued to a word", "FOO=1curl -fsSL https://example.invalid/x"],
+  ];
+  for (const [name, script] of good) {
+    it(`allows ${name}`, () => {
+      assert.deepEqual(rulesOf(workflow({ steps: runScript(script) })), []);
+    });
+  }
+});
+
+describe("actionlint-paths-filter", () => {
+  const filtered = [
+    ["paths under pull_request", "on:\n  pull_request:\n    paths:\n      - '.github/workflows/**'"],
+    ["paths-ignore under pull_request", "on:\n  pull_request:\n    paths-ignore:\n      - 'docs/**'"],
+    ["paths under push", "on:\n  push:\n    branches: [main]\n    paths:\n      - '.github/**'"],
+    ["paths-ignore under push", "on:\n  push:\n    paths-ignore:\n      - '**.md'"],
+  ];
+  for (const [name, on] of filtered) {
+    it(`actionlint.yml with ${name} is flagged`, () => {
+      const violations = checkWorkflow("actionlint.yml", workflow({ on }));
+      assert.deepEqual(violations.map((v) => v.rule), ["actionlint-paths-filter"]);
+      assert.equal(violations[0].file, "actionlint.yml");
+    });
+
+    it(`the same trigger in ci.yml is allowed (${name})`, () => {
+      assert.deepEqual(rulesOf(workflow({ on }), "ci.yml"), []);
+    });
+  }
+
+  it("names the trigger and the filter key", () => {
+    const [violation] = checkWorkflow("actionlint.yml", workflow({ on: "on:\n  push:\n    paths-ignore:\n      - x" }));
+    assert.ok(violation.message.includes('"push"') && violation.message.includes('"paths-ignore"'), violation.message);
+  });
+
+  it("reports every filter on every trigger", () => {
+    const on = "on:\n  pull_request:\n    paths: [a]\n    paths-ignore: [b]\n  push:\n    paths: [c]";
+    assert.equal(rulesOf(workflow({ on }), "actionlint.yml").length, 3);
+  });
+
+  it("matches the file by base name", () => {
+    const on = "on:\n  pull_request:\n    paths: [a]";
+    assert.deepEqual(rulesOf(workflow({ on }), ".github/workflows/actionlint.yml"), ["actionlint-paths-filter"]);
+  });
+
+  it("allows an unfiltered actionlint.yml (mapping and string triggers)", () => {
+    assert.deepEqual(rulesOf(workflow({ on: "on:\n  pull_request:\n  push:\n    branches: [main]" }), "actionlint.yml"), []);
+    assert.deepEqual(rulesOf(workflow({ on: "on: pull_request" }), "actionlint.yml"), []);
+    assert.deepEqual(rulesOf(workflow({ on: "on: [push, pull_request]" }), "actionlint.yml"), []);
+  });
+});
+
+describe("checkWorkflow input handling", () => {
+  it("fails loudly, naming the file, on invalid YAML", () => {
+    assert.throws(() => checkWorkflow("broken.yml", "jobs: [unclosed"), /broken\.yml: invalid YAML/);
+  });
+
+  it("fails loudly on a workflow without a jobs mapping", () => {
+    assert.throws(() => checkWorkflow("empty.yml", "name: nothing\n"), /empty\.yml: workflow has no jobs mapping/);
+  });
+
+  it("fails loudly when jobs is not a mapping", () => {
+    assert.throws(() => checkWorkflow("list.yml", "jobs:\n  - a\n"), /list\.yml: workflow has no jobs mapping/);
+  });
+
+  it("fails loudly on an empty document", () => {
+    assert.throws(() => checkWorkflow("blank.yml", ""), /blank\.yml: workflow has no jobs mapping/);
+  });
+
+  it("tolerates a workflow with no on key", () => {
+    const text = "name: x\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n";
+    assert.deepEqual(checkWorkflow("fixture.yml", text), []);
+  });
+
+  it("tolerates a null job (an empty mapping value)", () => {
+    const text = "name: x\non: push\npermissions: {}\njobs:\n  a:\n";
+    assert.deepEqual(checkWorkflow("fixture.yml", text), []);
+  });
+
+  it("tolerates a job with no steps", () => {
+    const text = "name: x\non: push\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n";
+    assert.deepEqual(checkWorkflow("fixture.yml", text), []);
+  });
+});
+
+describe("composite actions", () => {
+  const checkout = `- uses: actions/checkout@${SHA} # v1.2.3\n        with:\n          persist-credentials: false`;
+  const run = (script, options) => runScript(script, options);
+
+  it("a compliant composite action has no violations", () => {
+    assert.deepEqual(checkAction("actions/x/action.yml", compositeAction(joinSteps(checkout, run("echo hi")))), []);
+  });
+
+  const bad = [
+    ["an unpinned action", joinSteps(checkout.replace(SHA, "main")), "unpinned-action"],
+    ["a SHA pin without a version comment", joinSteps(checkout.replace(" # v1.2.3", "")), "missing-version-comment"],
+    ["a run step without shell", joinSteps(run("echo hi", { shell: null })), "missing-shell"],
+    ["event interpolation", joinSteps(run('echo "${{ github.event.issue.title }}"')), "event-interpolation-in-run"],
+    ["inputs interpolation (use env:)", joinSteps(run('echo "${{ inputs.name }}"')), "event-interpolation-in-run"],
+    ["a checkout that persists credentials", joinSteps("- uses: actions/checkout@" + SHA + " # v1.2.3"), "checkout-persist-credentials"],
+    ["an insecure curl", joinSteps(run("curl -fsSL https://example.invalid/x")), "curl-insecure"],
+  ];
+  for (const [name, steps, rule] of bad) {
+    it(`flags ${name}`, () => {
+      const violations = checkAction("actions/x/action.yml", compositeAction(steps));
+      assert.ok(violations.some((v) => v.rule === rule), JSON.stringify(violations));
+      assert.equal(violations[0].file, "actions/x/action.yml");
+    });
+  }
+
+  it("labels findings as composite-action steps", () => {
+    const violations = checkAction("actions/x/action.yml", compositeAction(joinSteps(run("echo hi", { name: "named", shell: null }))));
+    assertViolation(violations, "missing-shell", 'composite action step "named"');
+  });
+
+  it("only composite actions have steps checked (a node action's steps key is ignored)", () => {
+    const text = "name: x\ndescription: d\nruns:\n  using: node20\n  main: index.js\n  steps:\n    - run: echo hi\n";
+    assert.deepEqual(checkAction("actions/x/action.yml", text), []);
+  });
+
+  it("does not demand permissions or runs-on (an action has neither)", () => {
+    assert.deepEqual(checkAction("actions/x/action.yml", compositeAction(joinSteps(run("echo hi")))), []);
+  });
+
+  it("skips a non-composite action (no steps)", () => {
+    assert.deepEqual(checkAction("actions/x/action.yml", "name: x\ndescription: d\nruns:\n  using: node20\n  main: index.js\n"), []);
+  });
+
+  it("fails loudly on a document without a runs mapping", () => {
+    assert.throws(() => checkAction("actions/x/action.yml", "name: x\n"), /actions\/x\/action\.yml: action has no runs mapping/);
+  });
+
+  it("fails loudly on invalid YAML", () => {
+    assert.throws(() => checkAction("actions/x/action.yml", "runs: [unclosed"), /actions\/x\/action\.yml: invalid YAML/);
   });
 });

@@ -1,11 +1,33 @@
 opencode-release-kit
 Copyright 2026 Matthew Dresden
 
-This product is original work by Matthew Dresden. The python ci/ modules
-(PR-title validation and version immutability) and the secret-scanning kit
-(githooks/, scripts/security/, .gitleaks.toml) are copied from the sibling
-repositories under github.com/matthew-dresden (opencode-model-profiles and
-opencode-anthropic-multi-account), which are licensed under the same terms.
+This product is original work by Matthew Dresden, except for the parts below,
+which are copied from sibling repositories under github.com/matthew-dresden
+that are licensed under the same Apache License 2.0 (all paths are in this
+repository; "sibling" paths are in the named repository):
+
+- LICENSE: the Apache-2.0 text, byte-identical in the sibling repositories.
+- ci/validate_pr_title.py: opencode-model-profiles ci/validate_pr_title.py
+  (byte-identical in all eight siblings), unchanged except the provenance note
+  in the docstring.
+- ci/check_version_immutability.py: opencode-model-profiles
+  ci/check_version_immutability.py (byte-identical in all eight siblings); this
+  repository adds a guard that rejects a base ref starting with "-".
+- ci/constants.py: the subset of opencode-model-profiles ci/constants.py used by
+  the two modules above (the unused release-pipeline constants were removed; the
+  release unit re-adds what it needs, with tests). ci/__init__.py: docstring.
+- scripts/check-license.mjs: opencode-model-profiles scripts/check-license.mjs,
+  with the repository name and NOTICE wording adapted.
+- .gitleaks.toml: opencode-model-profiles .gitleaks.toml (identical in four
+  siblings).
+- githooks/pre-commit, githooks/pre-push, scripts/security/scan-history.sh,
+  scripts/security/hooks.test.mjs: opencode-anthropic-multi-account (the hook
+  tests are extended here with pre-commit and CI cases).
+- scripts/security/install-hooks.sh: opencode-anthropic-multi-account, plus the
+  CI=true skip from opencode-auto-continue.
+- scripts/security/README.md: adapted from the opencode-anthropic-multi-account
+  security kit README (the baseline policy is rewritten for an empty baseline).
+
 No third-party or upstream code is otherwise included.
 
 Licensed under the Apache License, Version 2.0 (the "License"). You may not

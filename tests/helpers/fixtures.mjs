@@ -1,0 +1,130 @@
+// Shared fixtures for the policy tests: a known-good workflow builder, the
+// independently hard-coded expected policy lists, and scratch-repository
+// helpers. Not a test file (it does not match tests/*.test.mjs).
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+export const SHA = "0123456789abcdef0123456789abcdef01234567";
+
+// Hard-coded on purpose: the policy exports are asserted against these
+// literals, so dropping an entry from the policy is caught by a test.
+export const EXPECTED_REQUIRED_WORKFLOWS = ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml"];
+
+export const EXPECTED_GOVERNANCE_FILES = [
+  ".editorconfig",
+  ".github/CODEOWNERS",
+  ".github/ISSUE_TEMPLATE/bug_report.md",
+  ".github/ISSUE_TEMPLATE/config.yml",
+  ".github/ISSUE_TEMPLATE/feature_request.md",
+  ".github/PULL_REQUEST_TEMPLATE.md",
+  ".github/dependabot.yml",
+  ".gitignore",
+  ".gitleaks-baseline.json",
+  ".gitleaks.toml",
+  "CHANGELOG.md",
+  "CONTRIBUTING.md",
+  "LICENSE",
+  "NOTICE",
+  "README.md",
+  "SECURITY.md",
+  "githooks/pre-commit",
+  "githooks/pre-push",
+  "scripts/security/README.md",
+  "scripts/security/install-hooks.sh",
+  "scripts/security/scan-history.sh",
+];
+
+// The string the policy forbids in any file, assembled at runtime so this
+// repository never contains it literally.
+export const INLINE_ALLOW_MARKER = ["gitleaks", "allow"].join(":");
+
+const created = [];
+
+export function cleanupScratch() {
+  for (const dir of created) rmSync(dir, { recursive: true, force: true });
+}
+
+export function makeTempDir(label) {
+  const dir = mkdtempSync(path.join(tmpdir(), `${label}-`));
+  created.push(dir);
+  return dir;
+}
+
+export function writeRepoFile(root, relPath, content) {
+  mkdirSync(path.dirname(path.join(root, relPath)), { recursive: true });
+  writeFileSync(path.join(root, relPath), content);
+}
+
+// A scratch repository holding exactly what checkRepository reads: the real
+// workflows and the real governance files (copied from the literal list).
+export function scratchRepo() {
+  const dir = makeTempDir("policy-repo");
+  cpSync(path.join(REPO_ROOT, ".github", "workflows"), path.join(dir, ".github", "workflows"), { recursive: true });
+  for (const file of EXPECTED_GOVERNANCE_FILES) {
+    mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    cpSync(path.join(REPO_ROOT, file), path.join(dir, file));
+  }
+  return dir;
+}
+
+export const indent = (text, spaces) =>
+  text
+    .split("\n")
+    .map((line) => `${" ".repeat(spaces)}${line}`)
+    .join("\n");
+
+// A run step (block scalar). `shell: null` omits the shell key.
+export function runScript(script, { name = "step", shell = "bash" } = {}) {
+  const shellLine = shell === null ? "" : `\n        shell: ${shell}`;
+  return `- name: ${name}${shellLine}\n        run: |\n${indent(script, 10)}`;
+}
+
+// An action step carrying `with.script`; `uses` is the pinned reference.
+export function withScript(uses, script, comment = "v1.0.0") {
+  return `- uses: "${uses}" # ${comment}\n        with:\n          script: |\n${indent(script, 12)}`;
+}
+
+export const joinSteps = (...steps) => steps.join("\n      ");
+
+// A workflow that satisfies every rule; negative fixtures change one aspect.
+export function workflow({
+  on = "on:\n  pull_request:",
+  top = "permissions: {}",
+  jobPermissions = "permissions:\n      contents: read",
+  runsOn = "ubuntu-latest",
+  jobExtra = "",
+  checkoutUses = `actions/checkout@${SHA} # v1.2.3`,
+  checkoutWith = "with:\n          persist-credentials: false",
+  checkout = null,
+  runStep = "- name: say\n        shell: bash\n        run: echo hello",
+  steps = "",
+} = {}) {
+  const checkoutStep = checkout ?? `- uses: ${checkoutUses}${checkoutWith ? `\n        ${checkoutWith}` : ""}`;
+  return `name: fixture
+${on}
+${top}
+jobs:
+  build:
+    runs-on: ${runsOn}
+    ${jobPermissions}
+    ${jobExtra}
+    steps:
+      ${checkoutStep}
+      ${runStep}
+      ${steps}
+`;
+}
+
+// A composite action carrying the given step blocks.
+export function compositeAction(steps) {
+  return `name: fixture action
+description: fixture
+runs:
+  using: composite
+  steps:
+      ${steps}
+`;
+}

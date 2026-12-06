@@ -1,0 +1,498 @@
+// Repository-level rules of scripts/workflow-policy.mjs: the required-file
+// lists, dependabot, CODEOWNERS, the gitleaks configuration, composite
+// actions, and the checkRepository wiring that ties them together.
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { after, describe, it } from "node:test";
+
+import {
+  CODEOWNERS_CRITICAL_PATHS,
+  GOVERNANCE_FILES,
+  REQUIRED_DEPENDABOT_ECOSYSTEMS,
+  REQUIRED_WORKFLOWS,
+  checkCodeowners,
+  checkDependabot,
+  checkGitleaksBaseline,
+  checkGitleaksConfig,
+  checkRepository,
+  listActionFiles,
+} from "../scripts/workflow-policy.mjs";
+import {
+  EXPECTED_GOVERNANCE_FILES,
+  EXPECTED_REQUIRED_WORKFLOWS,
+  INLINE_ALLOW_MARKER,
+  REPO_ROOT,
+  SHA,
+  cleanupScratch,
+  compositeAction,
+  joinSteps,
+  makeTempDir,
+  runScript,
+  scratchRepo,
+  workflow,
+  writeRepoFile,
+} from "./helpers/fixtures.mjs";
+
+after(cleanupScratch);
+
+const rules = (violations) => violations.map((v) => v.rule);
+const real = (relPath) => readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+
+describe("the policy's own lists, against independently hard-coded expectations", () => {
+  it("REQUIRED_WORKFLOWS", () => {
+    assert.deepEqual([...REQUIRED_WORKFLOWS].sort(), EXPECTED_REQUIRED_WORKFLOWS);
+  });
+
+  it("GOVERNANCE_FILES", () => {
+    assert.deepEqual([...GOVERNANCE_FILES].sort(), EXPECTED_GOVERNANCE_FILES);
+  });
+
+  it("REQUIRED_DEPENDABOT_ECOSYSTEMS", () => {
+    assert.deepEqual([...REQUIRED_DEPENDABOT_ECOSYSTEMS].sort(), ["github-actions", "npm"]);
+  });
+
+  it("CODEOWNERS_CRITICAL_PATHS", () => {
+    assert.deepEqual([...CODEOWNERS_CRITICAL_PATHS].sort(), [".github", "actions", "infra"]);
+  });
+
+  for (const file of EXPECTED_GOVERNANCE_FILES) {
+    it(`the real repository has a non-empty ${file}`, () => {
+      assert.ok(real(file).trim().length > 0);
+    });
+  }
+});
+
+describe("checkRepository on the real repository", () => {
+  it("reports nothing", () => {
+    assert.deepEqual(checkRepository(REPO_ROOT), []);
+  });
+
+  it("a pristine scratch copy reports nothing (guards the harness)", () => {
+    assert.deepEqual(checkRepository(scratchRepo()), []);
+  });
+});
+
+describe("checkRepository: required workflows and governance files", () => {
+  for (const required of EXPECTED_REQUIRED_WORKFLOWS) {
+    it(`reports exactly the missing required workflow ${required}`, () => {
+      const dir = scratchRepo();
+      rmSync(path.join(dir, ".github", "workflows", required));
+      const violations = checkRepository(dir);
+      assert.deepEqual(rules(violations), ["required-workflow"]);
+      assert.equal(violations[0].file, `.github/workflows/${required}`);
+      assert.ok(violations[0].message.includes(required), violations[0].message);
+    });
+  }
+
+  for (const file of EXPECTED_GOVERNANCE_FILES) {
+    it(`reports exactly the missing governance file ${file}`, () => {
+      const dir = scratchRepo();
+      rmSync(path.join(dir, file));
+      const violations = checkRepository(dir);
+      assert.deepEqual(rules(violations), ["governance-file"]);
+      assert.equal(violations[0].file, file);
+      assert.ok(violations[0].message.includes("missing") && violations[0].message.includes(file), violations[0].message);
+    });
+
+    it(`reports exactly the empty governance file ${file}`, () => {
+      const dir = scratchRepo();
+      writeFileSync(path.join(dir, file), "  \n\t\n");
+      const violations = checkRepository(dir);
+      assert.deepEqual(rules(violations), ["governance-file"]);
+      assert.equal(violations[0].file, file);
+      assert.ok(violations[0].message.includes("empty") && violations[0].message.includes(file), violations[0].message);
+    });
+  }
+
+  it("fails loudly when the workflows directory is missing", () => {
+    assert.throws(() => checkRepository(makeTempDir("no-workflows")), /workflows directory is missing/);
+  });
+
+  it("discovers .yml and .yaml workflow files and ignores other extensions", () => {
+    const dir = scratchRepo();
+    const bad = workflow({ checkoutUses: "actions/checkout@v7" });
+    writeRepoFile(dir, ".github/workflows/extra.yml", bad);
+    writeRepoFile(dir, ".github/workflows/other.yaml", bad);
+    writeRepoFile(dir, ".github/workflows/notes.txt", "not a workflow");
+    const violations = checkRepository(dir);
+    assert.deepEqual(violations.map((v) => `${v.file}:${v.rule}`).sort(), ["extra.yml:unpinned-action", "other.yaml:unpinned-action"]);
+  });
+
+  it("reports a violation in each real workflow when it is mutated", () => {
+    // codeql.yml has no run steps, so it has no shell to mutate.
+    for (const name of ["actionlint.yml", "ci.yml", "security.yml"]) {
+      const dir = scratchRepo();
+      const file = path.join(dir, ".github", "workflows", name);
+      writeFileSync(file, readFileSync(file, "utf8").replace(/shell: bash/, "shell: sh"));
+      const violations = checkRepository(dir);
+      assert.ok(violations.some((v) => v.file === name && v.rule === "missing-shell"), `${name}: ${JSON.stringify(violations)}`);
+    }
+  });
+
+  it("reports an actionlint.yml that gained a paths filter", () => {
+    const dir = scratchRepo();
+    const file = path.join(dir, ".github", "workflows", "actionlint.yml");
+    writeFileSync(file, readFileSync(file, "utf8").replace("pull_request:", "pull_request:\n    paths:\n      - 'x/**'"));
+    assert.deepEqual(rules(checkRepository(dir)), ["actionlint-paths-filter"]);
+  });
+});
+
+describe("checkRepository: wiring of dependabot, CODEOWNERS and the gitleaks checks", () => {
+  it("runs the dependabot checks over .github/dependabot.yml", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".github/dependabot.yml", real(".github/dependabot.yml").replace(/package-ecosystem: "npm"/, 'package-ecosystem: "pip"'));
+    const violations = checkRepository(dir);
+    assert.deepEqual(rules(violations), ["dependabot-ecosystem"]);
+    assert.equal(violations[0].file, ".github/dependabot.yml");
+    assert.ok(violations[0].message.includes("npm"));
+  });
+
+  it("runs the CODEOWNERS checks over .github/CODEOWNERS", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".github/CODEOWNERS", "/.github/** @a\n/infra/** @a\n/actions/** @a\n");
+    const violations = checkRepository(dir);
+    assert.deepEqual(rules(violations), ["codeowners-default"]);
+    assert.equal(violations[0].file, ".github/CODEOWNERS");
+    assert.ok(violations[0].message.includes('"*" rule'), violations[0].message);
+  });
+
+  it("flags a root .gitleaksignore", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".gitleaksignore", "abc:def:generic-api-key:1\n");
+    const violations = checkRepository(dir);
+    assert.deepEqual(rules(violations), ["gitleaks-ignore-file"]);
+    assert.equal(violations[0].file, ".gitleaksignore");
+    assert.ok(violations[0].message.includes(".gitleaksignore must not exist"), violations[0].message);
+  });
+
+  it("flags an inline allow marker in any file, naming it", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "src/deep/thing.js", `const k = "x"; // ${INLINE_ALLOW_MARKER}\n`);
+    const violations = checkRepository(dir);
+    assert.deepEqual(rules(violations), ["gitleaks-inline-allow"]);
+    assert.equal(violations[0].file, "src/deep/thing.js");
+    assert.ok(violations[0].message.includes("src/deep/thing.js") && violations[0].message.includes("allow marker"), violations[0].message);
+  });
+
+  it("flags the inline allow marker in a governance file too", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "README.md", `# x\n${INLINE_ALLOW_MARKER}\n`);
+    assert.deepEqual(rules(checkRepository(dir)), ["gitleaks-inline-allow"]);
+  });
+
+  it("does not scan node_modules or .git for the marker", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "node_modules/pkg/index.js", INLINE_ALLOW_MARKER);
+    writeRepoFile(dir, ".git/info/exclude", INLINE_ALLOW_MARKER);
+    assert.deepEqual(checkRepository(dir), []);
+  });
+
+  it("skips binary files when scanning for the marker", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "blob.bin", `\u0000${INLINE_ALLOW_MARKER}`);
+    assert.deepEqual(checkRepository(dir), []);
+  });
+
+  it("runs the baseline checks over .gitleaks-baseline.json", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".gitleaks-baseline.json", '[{"RuleID":"generic-api-key"}]');
+    const violations = checkRepository(dir);
+    assert.deepEqual(rules(violations), ["gitleaks-baseline"]);
+    assert.equal(violations[0].file, ".gitleaks-baseline.json");
+  });
+
+  it("runs the config checks over .gitleaks.toml", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".gitleaks.toml", "[extend]\nuseDefault = false\n");
+    const violations = checkRepository(dir);
+    assert.deepEqual(rules(violations), ["gitleaks-config"]);
+    assert.equal(violations[0].file, ".gitleaks.toml");
+  });
+});
+
+describe("checkRepository: composite actions", () => {
+  const good = joinSteps(`- uses: actions/checkout@${SHA} # v1.2.3\n        with:\n          persist-credentials: false`, runScript("echo hi"));
+
+  it("tolerates a repository with no actions directory", () => {
+    assert.deepEqual(listActionFiles(makeTempDir("no-actions")), []);
+  });
+
+  it("covers a present, compliant action with no violations", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "actions/good/action.yml", compositeAction(good));
+    assert.deepEqual(checkRepository(dir), []);
+  });
+
+  it("applies the step rules to actions/**/action.yml and names the relative path", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "actions/bad/action.yml", compositeAction(joinSteps(runScript("echo hi", { shell: null }))));
+    const violations = checkRepository(dir);
+    assert.deepEqual(rules(violations), ["missing-shell"]);
+    assert.equal(violations[0].file, "actions/bad/action.yml");
+  });
+
+  it("walks nested directories and the .yaml extension", () => {
+    const dir = scratchRepo();
+    const bad = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
+    writeRepoFile(dir, "actions/a/b/c/action.yaml", bad);
+    writeRepoFile(dir, "actions/a/b/c/readme.md", "not an action");
+    const violations = checkRepository(dir);
+    assert.deepEqual(violations.map((v) => `${v.file}:${v.rule}`), ["actions/a/b/c/action.yaml:missing-shell"]);
+  });
+
+  it("lists action files sorted by path", () => {
+    const dir = makeTempDir("actions-list");
+    writeRepoFile(dir, "actions/z/action.yml", "x");
+    writeRepoFile(dir, "actions/a/action.yml", "x");
+    writeRepoFile(dir, "actions/m/other.yml", "x");
+    assert.deepEqual(listActionFiles(dir), ["actions/a/action.yml", "actions/z/action.yml"]);
+  });
+});
+
+describe("checkDependabot", () => {
+  const entry = (ecosystem, extra = '    directory: "/"') =>
+    `  - package-ecosystem: "${ecosystem}"\n${extra}\n    schedule:\n      interval: weekly\n    cooldown:\n      default-days: 7\n`;
+  const file = (...entries) => `version: 2\nupdates:\n${entries.join("")}`;
+  const both = file(entry("github-actions"), entry("npm"));
+
+  it("accepts the real dependabot.yml", () => {
+    assert.deepEqual(checkDependabot(real(".github/dependabot.yml")), []);
+  });
+
+  it("accepts github-actions + npm", () => {
+    assert.deepEqual(checkDependabot(both), []);
+  });
+
+  it("accepts the `directories:` form listing /", () => {
+    const text = file(entry("github-actions", '    directories: ["/", "/sub"]'), entry("npm", "    directories:\n      - /"));
+    assert.deepEqual(checkDependabot(text), []);
+  });
+
+  for (const missing of ["github-actions", "npm"]) {
+    it(`reports ${missing} missing`, () => {
+      const present = ["github-actions", "npm"].filter((e) => e !== missing);
+      const violations = checkDependabot(file(...present.map((e) => entry(e))));
+      assert.deepEqual(rules(violations), ["dependabot-ecosystem"]);
+      assert.ok(violations[0].message.includes(`"${missing}"`));
+      assert.equal(violations[0].file, ".github/dependabot.yml");
+    });
+  }
+
+  it("reports both ecosystems when updates is absent or not a list", () => {
+    assert.deepEqual(rules(checkDependabot("version: 2\n")), ["dependabot-ecosystem", "dependabot-ecosystem"]);
+    assert.deepEqual(rules(checkDependabot("version: 2\nupdates: nope\n")), ["dependabot-ecosystem", "dependabot-ecosystem"]);
+  });
+
+  it("reports an ecosystem declared only for a directory other than /", () => {
+    const text = file(entry("github-actions"), entry("npm", '    directory: "/sub"'));
+    assert.deepEqual(rules(checkDependabot(text)), ["dependabot-ecosystem"]);
+  });
+
+  it("reports directories that do not include /", () => {
+    const text = file(entry("github-actions"), entry("npm", "    directories: [/a, /b]"));
+    assert.deepEqual(rules(checkDependabot(text)), ["dependabot-ecosystem"]);
+  });
+
+  it("tolerates a null entry and a second entry for the same ecosystem", () => {
+    const text = `${both}  -\n${entry("npm", '    directory: "/sub"')}`;
+    assert.deepEqual(checkDependabot(text), []);
+  });
+
+  it("reports an entry without a cooldown, naming the ecosystem", () => {
+    const text = file(entry("github-actions"), `  - package-ecosystem: "npm"\n    directory: "/"\n    schedule:\n      interval: weekly\n`);
+    const violations = checkDependabot(text);
+    assert.deepEqual(rules(violations), ["dependabot-cooldown"]);
+    assert.ok(violations[0].message.includes('"npm"'));
+  });
+
+  for (const days of ["0", "-1", "soon", "1.5"]) {
+    it(`reports a cooldown default-days of ${days}`, () => {
+      const text = both.replace(/default-days: 7/, `default-days: ${days}`);
+      assert.deepEqual(rules(checkDependabot(text)), ["dependabot-cooldown"]);
+    });
+  }
+
+  it("accepts a cooldown of 1 day", () => {
+    assert.deepEqual(checkDependabot(both.replace(/default-days: 7/g, "default-days: 1")), []);
+  });
+
+  it("fails loudly on invalid YAML", () => {
+    assert.throws(() => checkDependabot("updates: [unclosed"), /dependabot\.yml: invalid YAML/);
+  });
+});
+
+describe("checkCodeowners", () => {
+  const owners = (...lines) => `${lines.join("\n")}\n`;
+  const critical = [".github/** @a", "infra/** @a", "actions/** @a"];
+
+  it("accepts the real CODEOWNERS", () => {
+    assert.deepEqual(checkCodeowners(real(".github/CODEOWNERS")), []);
+  });
+
+  it("accepts anchored directory forms", () => {
+    assert.deepEqual(checkCodeowners(owners("* @a", "/.github/ @a", "/infra/ @a", "/actions/ @a")), []);
+    assert.deepEqual(checkCodeowners(owners("* @a", "/.github/** @a", "/infra/** @a", "/actions/** @a")), []);
+    assert.deepEqual(checkCodeowners(owners("* @a", ".github/** @a", "infra/** @a", "actions/** @a")), []);
+    assert.deepEqual(checkCodeowners(owners("* @a", ".github @a", "infra @a", "actions @a")), []);
+  });
+
+  it("accepts team and email owners and several owners", () => {
+    assert.deepEqual(checkCodeowners(owners("* @org/team a@example.com @b", ...critical)), []);
+  });
+
+  const goodOwners = ["@first.last", "@org/team-x.y", "abc@example.com", "@a   @b"];
+  for (const line of goodOwners) {
+    it(`accepts the owner list ${JSON.stringify(line)}`, () => {
+      assert.deepEqual(checkCodeowners(owners(`* ${line}`, ...critical)), []);
+    });
+  }
+
+  it("accepts runs of spaces and tabs between the pattern and the owner", () => {
+    assert.deepEqual(checkCodeowners(owners("*   @a", ...critical)), []);
+    assert.deepEqual(checkCodeowners(owners("*\t@a", ...critical)), []);
+  });
+
+  it("accepts an indented rule and a trailing comment", () => {
+    assert.deepEqual(checkCodeowners(owners("   * @a  # everything", ...critical)), []);
+  });
+
+  it("reports a missing * rule", () => {
+    const violations = checkCodeowners(owners(...critical));
+    assert.deepEqual(rules(violations), ["codeowners-default"]);
+    assert.equal(violations[0].file, ".github/CODEOWNERS");
+  });
+
+  const noOwner = [
+    ["a * rule with no owner", "*"],
+    ["a * rule whose only token is a comment", "* # @a"],
+    ["a * rule with a non-owner token", "* nobody"],
+    ["a * rule with a bare @", "* @"],
+    ["a * rule with a trailing punctuation owner", "* @a!"],
+    ["a * rule with an email lacking a dot", "* x@y"],
+    ["a * rule with a three-part team", "* @org/team/extra"],
+    ["a * rule with a double-@ email", "* a@b@c.d"],
+    ["a * rule with an owner containing a symbol before the dot", "* @b!.c"],
+    ["a * rule with an email whose domain is empty before the dot", "* a@.com"],
+    ["a * rule with an email whose tld is empty", "* a@b."],
+    ["a * rule with an @ inside the tld", "* a@b.c@d"],
+    ["a * rule with a symbol before an @owner", "* !@a"],
+    ["a * rule with an empty team", "* @org/"],
+    ["a * rule with a # glued inside an owner", "* @a#b"],
+    ["a * rule with one valid and one invalid owner", "* @a nobody"],
+  ];
+  for (const [name, line] of noOwner) {
+    it(`reports ${name}`, () => {
+      assert.deepEqual(rules(checkCodeowners(owners(line, ...critical))), ["codeowners-default"]);
+    });
+  }
+
+  it("does not count a commented-out * rule", () => {
+    assert.deepEqual(rules(checkCodeowners(owners("# * @a", "#* @a", ...critical))), ["codeowners-default"]);
+  });
+
+  it("does not count a path that merely contains *", () => {
+    assert.deepEqual(rules(checkCodeowners(owners("*.js @a", ...critical))), ["codeowners-default"]);
+  });
+
+  for (const missing of [".github", "infra", "actions"]) {
+    it(`reports a missing explicit ${missing} line`, () => {
+      const lines = critical.filter((line) => !line.startsWith(missing));
+      const violations = checkCodeowners(owners("* @a", ...lines));
+      assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
+      assert.ok(violations[0].message.includes(`"${missing}"`), violations[0].message);
+    });
+  }
+
+  const notCovering = [
+    ["a critical path with no owner", "/.github/**", ".github"],
+    ["the single-level glob /.github/* (it does not cover nested files)", "/.github/* @a", ".github"],
+    ["a longer directory name sharing the prefix", ".github-extra/** @a", ".github"],
+    ["a commented-out critical line", "# .github/** @a", ".github"],
+    ["a nested path below the critical directory", "docs/.github/** @a", ".github"],
+  ];
+  for (const [name, line, path_] of notCovering) {
+    it(`does not accept ${name}`, () => {
+      const lines = critical.filter((l) => !l.startsWith(path_));
+      const violations = checkCodeowners(owners("* @a", ...lines, line));
+      assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
+      assert.ok(violations[0].message.includes(`"${path_}"`));
+    });
+  }
+
+  it("reports every missing critical path", () => {
+    assert.deepEqual(rules(checkCodeowners(owners("* @a"))), ["codeowners-critical-path", "codeowners-critical-path", "codeowners-critical-path"]);
+  });
+
+  it("accepts CRLF line endings", () => {
+    assert.deepEqual(checkCodeowners(["* @a", ...critical].join("\r\n")), []);
+  });
+});
+
+describe("checkGitleaksBaseline", () => {
+  it("accepts the empty array in any spacing", () => {
+    for (const text of ["[]", "[]\n", " [ ] \n", "[\n]\n"]) assert.deepEqual(checkGitleaksBaseline(text), [], JSON.stringify(text));
+  });
+
+  const bad = [
+    ["one finding", '[{"RuleID":"generic-api-key"}]'],
+    ["an empty object entry", "[{}]"],
+    ["a null entry", "[null]"],
+    ["a non-array object", "{}"],
+    ["null", "null"],
+    ["a string", '"x"'],
+    ["invalid JSON", "[unclosed"],
+  ];
+  for (const [name, text] of bad) {
+    it(`reports ${name}, stating that the owner must approve baseline changes`, () => {
+      const violations = checkGitleaksBaseline(text);
+      assert.deepEqual(rules(violations), ["gitleaks-baseline"]);
+      assert.equal(violations[0].file, ".gitleaks-baseline.json");
+      assert.match(violations[0].message, /owner/);
+    });
+  }
+});
+
+describe("checkGitleaksConfig", () => {
+  it("accepts the real .gitleaks.toml", () => {
+    assert.deepEqual(checkGitleaksConfig(real(".gitleaks.toml")), []);
+  });
+
+  const good = [
+    ["canonical", "[extend]\nuseDefault = true\n"],
+    ["no spaces", "[extend]\nuseDefault=true\n"],
+    ["indented with a trailing comment", "[extend]\n  useDefault = true # keep the defaults\n"],
+    ["after other keys of the section", '[extend]\npath = "x.toml"\nuseDefault = true\n[[rules]]\nid = "a"\n'],
+    ["CRLF", "[extend]\r\nuseDefault = true\r\n"],
+    ["spaces inside the brackets", "[ extend ]\nuseDefault = true\n"],
+    ["a long trailing comment on the header", "[extend] # extend the default ruleset\nuseDefault = true\n"],
+    ["an empty [] line (not a header) inside the section", "[extend]\n[]\nuseDefault = true\n"],
+  ];
+  for (const [name, text] of good) {
+    it(`accepts ${name}`, () => {
+      assert.deepEqual(checkGitleaksConfig(text), []);
+    });
+  }
+
+  const bad = [
+    ["missing entirely", "# nothing\n"],
+    ["useDefault = false", "[extend]\nuseDefault = false\n"],
+    ["commented out", "[extend]\n# useDefault = true\n"],
+    ["a string 'true'", '[extend]\nuseDefault = "true"\n'],
+    ["no [extend] section", "useDefault = true\n"],
+    ["in another section", "[extend]\npath = 'x'\n[[rules]]\nuseDefault = true\n"],
+    ["in a section that merely starts with extend", "[extended]\nuseDefault = true\n"],
+    ["with trailing garbage", "[extend]\nuseDefault = true now\n"],
+    ["a key whose value merely looks like the header", "key = [extend]\nuseDefault = true\n"],
+    ["a header followed by garbage (not a header)", "[other]\n[extend] garbage\nuseDefault = true\n"],
+    ["an array-of-tables [[extend]]", "[[extend]]\nuseDefault = true\n"],
+  ];
+  for (const [name, text] of bad) {
+    it(`reports ${name}`, () => {
+      const violations = checkGitleaksConfig(text);
+      assert.deepEqual(rules(violations), ["gitleaks-config"]);
+      assert.equal(violations[0].file, ".gitleaks.toml");
+      assert.ok(violations[0].message.includes("useDefault = true"));
+    });
+  }
+});
