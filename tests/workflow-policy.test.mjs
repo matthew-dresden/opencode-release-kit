@@ -302,6 +302,24 @@ describe("local-action-outside-scan", () => {
     });
   }
 
+  const BACKSLASHED = ["./actions/..\\x", "./actions/x/..\\..\\y", "./actions\\x", "./.github\\actions\\x"];
+  for (const uses of BACKSLASHED) {
+    it(`flags the backslash local reference ${JSON.stringify(uses)} (a step, a job and a composite action step)`, () => {
+      assert.ok(uses.includes("\\"));
+      for (const text of [asStep(uses), asJob(uses)]) {
+        const violations = checkWorkflow("fixture.yml", text);
+        assert.deepEqual(violations.map((v) => v.rule), ["local-action-outside-scan"], text);
+        assertViolation(violations, "local-action-outside-scan", `"${uses}"`);
+        assertViolation(violations, "local-action-outside-scan", "backslash");
+        assertViolation(violations, "local-action-outside-scan", "Windows path separator");
+      }
+      const action = checkAction("actions/x/action.yml", compositeAction(`- uses: ${JSON.stringify(uses)}`));
+      assert.deepEqual(action.map((v) => v.rule), ["local-action-outside-scan"]);
+      assertViolation(action, "local-action-outside-scan", "backslash");
+      assert.equal(action[0].file, "actions/x/action.yml");
+    });
+  }
+
   for (const uses of INSIDE) {
     it(`accepts the local reference ${JSON.stringify(uses)} (a step, a job and a composite action step)`, () => {
       assert.deepEqual(rulesOf(asStep(uses)), []);
@@ -1622,18 +1640,42 @@ describe("composite actions", () => {
     assertViolation(violations, "missing-shell", 'composite action step "named"');
   });
 
-  it("only composite actions have steps checked (a node action's steps key is ignored)", () => {
-    const text = "name: x\ndescription: d\nruns:\n  using: node20\n  main: index.js\n  steps:\n    - run: echo hi\n";
-    assert.deepEqual(checkAction("actions/x/action.yml", text), []);
-  });
+  for (const using of ["Composite", "COMPOSITE", "cOmPoSiTe"]) {
+    it(`gives a bad step in a "using: ${using}" action the full step rules`, () => {
+      const text = compositeAction(joinSteps(run("echo hi", { shell: null }))).replace("using: composite", `using: ${using}`);
+      assert.notEqual(text, compositeAction(joinSteps(run("echo hi", { shell: null }))), "the replacement must change the action");
+      const violations = checkAction("actions/x/action.yml", text);
+      assert.deepEqual(violations.map((v) => v.rule), ["missing-shell"]);
+      assert.equal(violations[0].file, "actions/x/action.yml");
+    });
+
+    it(`accepts a good "using: ${using}" action`, () => {
+      assert.deepEqual(checkAction("actions/x/action.yml", compositeAction(joinSteps(run("echo hi"))).replace("using: composite", `using: ${using}`)), []);
+    });
+  }
 
   it("does not demand permissions or runs-on (an action has neither)", () => {
     assert.deepEqual(checkAction("actions/x/action.yml", compositeAction(joinSteps(run("echo hi")))), []);
   });
 
-  it("skips a non-composite action (no steps)", () => {
-    assert.deepEqual(checkAction("actions/x/action.yml", "name: x\ndescription: d\nruns:\n  using: node20\n  main: index.js\n"), []);
-  });
+  for (const using of ["node20", "node16", "NODE20", "docker", "Docker", "composite-x", "compositee"]) {
+    it(`rejects a "using: ${using}" action as non-composite-local-action (its code is not scanned), even with a steps key`, () => {
+      const text = `name: x\ndescription: d\nruns:\n  using: ${using}\n  main: index.js\n  steps:\n    - run: echo hi\n`;
+      const violations = checkAction("actions/x/action.yml", text);
+      assert.deepEqual(violations.map((v) => v.rule), ["non-composite-local-action"]);
+      assert.equal(violations[0].file, "actions/x/action.yml");
+      assert.ok(violations[0].message.includes("actions/x/action.yml") && violations[0].message.includes(`"${using}"`), violations[0].message);
+      assert.ok(violations[0].message.includes("only composite actions may live in the scanned roots"), violations[0].message);
+      assert.ok(violations[0].message.includes("node and docker action code is not scanned"), violations[0].message);
+    });
+  }
+
+  for (const [name, using] of [["missing", ""], ["null", "using:\n"], ["a number", "using: 5\n"], ["a boolean", "using: true\n"], ["a list", "using: [composite]\n"], ["a mapping", "using: {a: b}\n"]]) {
+    it(`throws, naming the file, when runs.using is ${name}`, () => {
+      const text = `name: x\ndescription: d\nruns:\n  ${using.replace(/\n$/, "")}\n  steps: []\n`;
+      assert.throws(() => checkAction("actions/x/action.yml", text), /actions\/x\/action\.yml: action runs\.using must be a string/);
+    });
+  }
 
   it("fails loudly on a document without a runs mapping", () => {
     assert.throws(() => checkAction("actions/x/action.yml", "name: x\n"), /actions\/x\/action\.yml: action has no runs mapping/);

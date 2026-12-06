@@ -9,6 +9,7 @@ import { after, describe, it } from "node:test";
 import { parseDocument } from "yaml";
 
 import {
+  ACTION_FILE_NAMES,
   ACTION_SEARCH_ROOTS,
   CODEOWNERS_CRITICAL_FILES,
   CODEOWNERS_CRITICAL_PATHS,
@@ -30,6 +31,7 @@ import {
   listWorkflowFiles,
 } from "../scripts/workflow-policy.mjs";
 import {
+  EXPECTED_ACTION_FILE_NAMES,
   EXPECTED_ACTION_SEARCH_ROOTS,
   EXPECTED_CODEOWNERS_CRITICAL_FILES,
   EXPECTED_CODEOWNERS_CRITICAL_PATHS,
@@ -41,9 +43,12 @@ import {
   INLINE_ALLOW_MARKER,
   REPO_ROOT,
   SHA,
+  badAction,
   cleanupScratch,
   compositeAction,
+  goodAction,
   joinSteps,
+  located,
   makeTempDir,
   runScript,
   scratchRepo,
@@ -87,6 +92,10 @@ describe("the policy's own lists, against independently hard-coded expectations"
 
   it("ACTION_SEARCH_ROOTS", () => {
     assert.deepEqual([...ACTION_SEARCH_ROOTS], EXPECTED_ACTION_SEARCH_ROOTS);
+  });
+
+  it("ACTION_FILE_NAMES", () => {
+    assert.deepEqual([...ACTION_FILE_NAMES], EXPECTED_ACTION_FILE_NAMES);
   });
 
   it("PRIVILEGED_TRIGGERS", () => {
@@ -351,8 +360,6 @@ describe("checkRepository: composite actions", () => {
 });
 
 describe("checkRepository: no directory is skipped inside the action search roots", () => {
-  const badAction = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
-
   for (const rel of ["actions/node_modules/x/action.yml", ".github/actions/node_modules/x/action.yml", "actions/.git/x/action.yml", ".github/node_modules/action.yml"]) {
     it(`lists and checks ${rel}`, () => {
       const dir = scratchRepo();
@@ -371,9 +378,6 @@ describe("checkRepository: no directory is skipped inside the action search root
 });
 
 describe("checkRepository: symlinks under the action search roots", () => {
-  const located = (violations) => violations.map((v) => `${v.file}:${v.rule}`);
-  const badAction = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
-
   // A scratch repository plus a real directory (outside the action roots) a link can point at.
   function repoWithTarget() {
     const dir = scratchRepo();
@@ -454,10 +458,6 @@ describe("checkRepository: symlinks under the action search roots", () => {
 });
 
 describe("checkRepository: composite actions under .github and case-insensitive names", () => {
-  const badAction = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
-  const goodAction = compositeAction(joinSteps(runScript("echo hi")));
-  const located = (violations) => violations.map((v) => `${v.file}:${v.rule}`);
-
   for (const rel of [
     ".github/actions/x/action.yml",
     ".github/actions/x/action.yaml",
@@ -527,10 +527,12 @@ describe("checkRepository: composite actions under .github and case-insensitive 
     assert.deepEqual(listActionFiles(dir), []);
   });
 
-  it("skips a non-composite action file under .github", () => {
+  it("rejects a non-composite action file under .github (its code is not scanned)", () => {
     const dir = scratchRepo();
     writeRepoFile(dir, ".github/actions/js/action.yml", "name: js\ndescription: d\nruns:\n  using: node20\n  main: index.js\n");
-    assert.deepEqual(checkRepository(dir), []);
+    const violations = checkRepository(dir);
+    assert.deepEqual(located(violations), [".github/actions/js/action.yml:non-composite-local-action"]);
+    assert.ok(violations[0].message.includes('"node20"'), violations[0].message);
   });
 
   it("throws, naming the file, on an unparseable action under .github", () => {
@@ -551,6 +553,103 @@ describe("checkRepository: composite actions under .github and case-insensitive 
     const dir = scratchRepo();
     for (const name of ["x.yml.bak", "yml", "yaml", "x.YML.bak", "ci.ymll"]) writeRepoFile(dir, `.github/workflows/${name}`, "x");
     assert.deepEqual(listWorkflowFiles(dir), ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml"]);
+  });
+});
+
+describe("checkRepository: only composite actions may live in the scanned roots", () => {
+  const nonComposite = (using, extra = "  main: index.js\n") => `name: x\ndescription: d\nruns:\n  using: ${using}\n${extra}`;
+
+  for (const [rel, using] of [
+    ["actions/js/action.yml", "node20"],
+    ["actions/img/action.yaml", "docker"],
+    [".github/actions/js/ACTION.YML", "NODE20"],
+    [".github/actions/img/action.yml", "Docker"],
+    ["actions/old/action.yml", "node16"],
+  ]) {
+    it(`reports ${rel} (using: ${using}) as non-composite-local-action, naming the file and the value`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, rel, nonComposite(using));
+      const violations = checkRepository(dir);
+      assert.deepEqual(located(violations), [`${rel}:non-composite-local-action`]);
+      const { message } = violations[0];
+      assert.ok(message.includes(rel) && message.includes(`"${using}"`), message);
+      assert.ok(message.includes("only composite actions may live") && message.includes("not scanned"), message);
+    });
+  }
+
+  it("throws, naming the file, on an action without runs.using", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "actions/x/action.yml", "name: x\ndescription: d\nruns:\n  main: index.js\n");
+    assert.throws(() => checkRepository(dir), /actions\/x\/action\.yml: .*runs\.using/);
+  });
+});
+
+describe("checkRepository: the repository root's own action file is scanned", () => {
+  const symlinkAt = (dir, target, rel) => symlinkSync(target, path.join(dir, rel));
+
+  for (const name of ["action.yml", "action.yaml", "ACTION.YML", "Action.Yaml"]) {
+    it(`reports a bad composite action ${name} in the repository root under its bare name`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, name, badAction);
+      assert.deepEqual(located(checkRepository(dir)), [`${name}:missing-shell`]);
+      assert.deepEqual(listActionFiles(dir), [name]);
+    });
+
+    it(`accepts a good composite action ${name} in the repository root`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, name, goodAction);
+      assert.deepEqual(checkRepository(dir), []);
+    });
+  }
+
+  it("reports a non-composite action file in the repository root", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "action.yml", "name: js\ndescription: d\nruns:\n  using: node20\n  main: index.js\n");
+    assert.deepEqual(located(checkRepository(dir)), ["action.yml:non-composite-local-action"]);
+  });
+
+  it("throws, naming the file, on an unparseable root action file", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "action.yml", "runs: [unclosed\n");
+    assert.throws(() => checkRepository(dir), /action\.yml: invalid YAML/);
+  });
+
+  it("lists the root action file together with the ones under the roots, sorted", () => {
+    const dir = makeTempDir("actions-root-and-roots");
+    for (const rel of ["actions/z/action.yml", "action.yaml", ".github/actions/m/action.yml"]) writeRepoFile(dir, rel, "x");
+    assert.deepEqual(listActionFiles(dir), [".github/actions/m/action.yml", "action.yaml", "actions/z/action.yml"]);
+  });
+
+  it("does not list look-alikes in the root, a directory named action.yml, or an action file in another root-level directory", () => {
+    const dir = makeTempDir("actions-root-lookalike");
+    for (const rel of ["notaction.yml", "action.yml.bak", "my-action.yaml", "action.json", "tools/action.yml", "docs/ACTION.YAML"]) {
+      writeRepoFile(dir, rel, "x");
+    }
+    writeRepoFile(dir, "action.yaml/inner.txt", "x");
+    assert.deepEqual(listActionFiles(dir), []);
+  });
+
+  it("reports a root-level symlink named like an action file under its bare name, and does not follow it", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "tools/real/action.yml", badAction);
+    symlinkAt(dir, "tools/real/action.yml", "action.yml");
+    const violations = checkRepository(dir);
+    assert.deepEqual(located(violations), ["action.yml:symlink-in-action-roots"]);
+    assert.ok(violations[0].message.includes("action.yml") && violations[0].message.includes("symbolic link"), violations[0].message);
+    assert.deepEqual(listActionFiles(dir), []);
+  });
+
+  it("reports a dangling root-level action symlink in any case", () => {
+    const dir = scratchRepo();
+    symlinkAt(dir, "nowhere", "ACTION.YAML");
+    assert.deepEqual(located(checkRepository(dir)), ["ACTION.YAML:symlink-in-action-roots"]);
+  });
+
+  it("does not report a root-level symlink that is not named like an action file", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "tools/file.yml", "x: 1\n");
+    symlinkAt(dir, "tools/file.yml", "linked.yml");
+    assert.deepEqual(checkRepository(dir), []);
   });
 });
 
@@ -906,7 +1005,6 @@ describe("checkRepository: the required jobs inside each required workflow", () 
   const MATRIX_JOB = "analyze";
   const MATRIX_CHECKS = EXPECTED_REQUIRED_WORKFLOW_CHECKS[MATRIX_WORKFLOW];
   const LANGUAGE_PATH = ["jobs", MATRIX_JOB, "strategy", "matrix", "language"];
-  const located = (violations) => violations.map((v) => `${v.file}:${v.rule}`);
 
   // Edits a scratch copy's workflow through the YAML document (comments and
   // formatting survive), then returns the violations of the whole repository.
@@ -1017,6 +1115,13 @@ describe("checkRepository: the required jobs inside each required workflow", () 
     assert.deepEqual(located(violations), MATRIX_CHECKS.map(() => `.github/workflows/${MATRIX_WORKFLOW}:required-job`));
     assert.ok(violations.some((v) => v.message.includes('"analyze (actions)"')), JSON.stringify(violations));
   });
+
+  for (const key of ["Exclude", "EXCLUDE", "eXcLuDe"]) {
+    it(`detects the matrix key ${key} as an exclude (fail closed, case-insensitively)`, () => {
+      const text = `jobs:\n  a:\n    name: check (\${{ matrix.os }})\n    strategy:\n      matrix:\n        os: [x]\n        ${key}:\n          - os: x\n    steps: []\n`;
+      assert.deepEqual(rules(checkRequiredJobs("w.yml", text, ["check (x)"])), ["required-job"]);
+    });
+  }
 
   it("reports the check of a required job that became a reusable-workflow call (uses:), whether it keeps its id or its name:", () => {
     for (const job of ["  lint:\n    uses: ./.github/workflows/x.yml", '  other:\n    name: lint\n    uses: ./.github/workflows/x.yml']) {

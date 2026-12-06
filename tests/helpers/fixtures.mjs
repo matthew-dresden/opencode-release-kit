@@ -78,6 +78,10 @@ export const EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST = [];
 // composite action files named action.yml or action.yaml in any case.
 export const EXPECTED_ACTION_SEARCH_ROOTS = ["actions", ".github"];
 
+// The file names (matched in any case) of a composite action: found under the
+// action search roots at any depth, and directly in the repository root.
+export const EXPECTED_ACTION_FILE_NAMES = ["action.yml", "action.yaml"];
+
 // The string the policy forbids in any file, assembled at runtime so this
 // repository never contains it literally.
 export const INLINE_ALLOW_MARKER = ["gitleaks", "allow"].join(":");
@@ -169,3 +173,11 @@ runs:
       ${steps}
 `;
 }
+
+// A composite action that breaks one step rule (a run step without shell), and
+// the same action made compliant.
+export const badAction = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
+export const goodAction = compositeAction(joinSteps(runScript("echo hi")));
+
+// "<file>:<rule>" for each violation, in order.
+export const located = (violations) => violations.map((v) => `${v.file}:${v.rule}`);

@@ -15,19 +15,25 @@
 // or a list of mappings. The error names the file.
 //
 // Scope: every .yml/.yaml file directly in .github/workflows (extension in any
-// case) and every composite action file (named action.yml or action.yaml, in
-// any case, anywhere under actions/ or .github/, so .github/actions/** and
-// anything below a subdirectory of .github/workflows/ too; a file directly in
-// .github/workflows/ is a workflow, whatever its name) gets the step rules (pins, shell,
-// injection, checkout credentials, curl hardening); workflows additionally get
-// the job-level rules (permissions, runners, secrets, privileged triggers,
-// merge keys in `on`). Those two roots (ACTION_SEARCH_ROOTS) are searched with
-// no directory skipped (a composite action below a node_modules directory is
-// still scanned), any symbolic link in them is a violation (rule
+// case) and every action file (named action.yml or action.yaml, in any case:
+// the one directly in the repository root, and any anywhere under actions/ or
+// .github/, so .github/actions/** and anything below a subdirectory of
+// .github/workflows/ too; a file directly in .github/workflows/ is a workflow,
+// whatever its name) gets the step rules (pins, shell, injection, checkout
+// credentials, curl hardening); workflows additionally get the job-level rules
+// (permissions, runners, secrets, privileged triggers, merge keys in `on`).
+// Only composite actions may live there: an action whose `runs.using` is not
+// `composite` (compared in any case) is a violation (rule
+// non-composite-local-action) because node and docker action code is not
+// scanned, and a missing or non-string `runs.using` throws. The two roots
+// (ACTION_SEARCH_ROOTS) are searched with no directory skipped (a composite
+// action below a node_modules directory is still scanned), any symbolic link in
+// them, and a root-level link named like an action file, is a violation (rule
 // symlink-in-action-roots; a link is never followed), and every local
 // `uses: ./...` (step or job, workflow or composite action) must resolve to a
-// path inside one of them (rule local-action-outside-scan), because nothing
-// outside them is scanned. The required workflow files must also emit the status
+// path inside one of the roots (rule local-action-outside-scan) and must not
+// contain a backslash (a Windows path separator that could hide a path outside
+// them), because nothing outside them is scanned. The required workflow files must also emit the status
 // checks the branch ruleset requires (REQUIRED_WORKFLOW_CHECKS), and
 // checkRepository can validate the RELEASE_BOT_LOGIN repository variable
 // (checkReleaseBotLogin).
@@ -144,14 +150,19 @@ const GITLEAKS_IGNORE_FILE = ".gitleaksignore";
 const INLINE_ALLOW_MARKER = ["gitleaks", "allow"].join(":");
 
 // The directories (relative to the repository root) searched, recursively, for
-// composite action files.
+// composite action files. The repository root's own action file (see
+// ACTION_FILE_NAMES) is scanned too, but only that file, not the root directory.
 export const ACTION_SEARCH_ROOTS = ["actions", ".github"];
+// The file names (matched in any case) of an action: the policy scans them
+// under the search roots at any depth and directly in the repository root.
+export const ACTION_FILE_NAMES = ["action.yml", "action.yaml"];
+// `runs.using` of the only kind of action the policy reads (compared in any case).
+const COMPOSITE_USING = "composite";
 // Relative to the repository root. Files directly in it are workflows even when
 // named action.yml; only deeper ones can be composite actions.
 const WORKFLOWS_DIRECTORY = ".github/workflows";
 const LOCAL_ACTION_PREFIX = "./";
 const WORKFLOW_FILE = /\.ya?ml$/i;
-const ACTION_FILE = /(?:^|\/)action\.ya?ml$/i;
 const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
 
 // owner/repo[/path]@<40 lowercase hex>
@@ -209,6 +220,8 @@ const CODEOWNER = /^(?:@[\w.-]+(?:\/[\w.-]+)?|[^@\s]+@[^@\s]+\.[^@\s]+)$/;
 function violation(file, rule, message) {
   return { file, rule, message };
 }
+
+const isActionFileName = (name) => ACTION_FILE_NAMES.includes(name.toLowerCase());
 
 function isMapping(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -338,7 +351,9 @@ function checkPins(file, document, entries) {
     if (typeof node.uses !== "string") continue;
     const value = node.uses;
     if (value.startsWith(LOCAL_ACTION_PREFIX)) {
-      if (!isInActionRoots(path.posix.normalize(value.slice(LOCAL_ACTION_PREFIX.length)))) {
+      if (value.includes("\\")) {
+        violations.push(violation(file, "local-action-outside-scan", `${label} uses the local reference "${value}", which contains a backslash (a Windows path separator): local references are resolved as POSIX paths, so a backslash can hide a path outside the scanned action roots; use forward slashes`));
+      } else if (!isInActionRoots(path.posix.normalize(value.slice(LOCAL_ACTION_PREFIX.length)))) {
         violations.push(violation(file, "local-action-outside-scan", `${label} uses the local reference "${value}", which resolves outside the scanned action roots: only ${ACTION_SEARCH_ROOTS.map((root) => `${root}/`).join(" and ")} are scanned, so a local action or reusable workflow must live there`));
       }
       continue;
@@ -599,7 +614,7 @@ function emittedCheckNames(jobId, job) {
   if (typeof job.name !== "string") return [];
   const keys = new Set([...job.name.matchAll(MATRIX_REFERENCE)].map((match) => match[1]));
   if (keys.size === 0) return job.name.includes("${{") ? [] : [job.name];
-  if (keys.size > 1 || (isMapping(matrix) && Object.hasOwn(matrix, MATRIX_EXCLUDE_KEY))) return [];
+  if (keys.size > 1 || (isMapping(matrix) && Object.keys(matrix).some((key) => key.toLowerCase() === MATRIX_EXCLUDE_KEY))) return [];
   const [key] = keys;
   const values = matrixValues(job, key);
   if (values === null) return [];
@@ -653,15 +668,23 @@ export function checkWorkflow(file, text, { privilegedAllowlist = PRIVILEGED_TRI
   ];
 }
 
-// The step rules over one composite action's text. Non-composite actions have
-// no steps and are skipped.
+// The step rules over one composite action's text (`runs.using` is compared in
+// any case). Only composite actions may live in the scanned roots: a node or
+// docker action's code is not scanned, so such an action is a violation
+// (non-composite-local-action). A missing or non-string `runs.using` throws.
 export function checkAction(file, text) {
   const document = parseYamlDocument(file, text);
   const doc = document.toJS();
   if (!isMapping(doc) || !isMapping(doc.runs)) {
     throw new Error(`${file}: action has no runs mapping`);
   }
-  if (doc.runs.using !== "composite") return [];
+  const { using } = doc.runs;
+  if (typeof using !== "string") {
+    throw new Error(`${file}: action runs.using must be a string (found: ${JSON.stringify(using ?? null)})`);
+  }
+  if (using.toLowerCase() !== COMPOSITE_USING) {
+    return [violation(file, "non-composite-local-action", `${file} declares runs.using ${JSON.stringify(using)}: only composite actions may live in the scanned roots (the repository root's action file, ${ACTION_SEARCH_ROOTS.map((dir) => `${dir}/`).join(" and ")}), because node and docker action code is not scanned; make it a composite action`)];
+  }
   return checkSteps(file, document, stepEntries("composite action", ["runs", "steps"], doc.runs.steps));
 }
 
@@ -810,14 +833,20 @@ export function listWorkflowFiles(root) {
     .sort();
 }
 
-// What the action search roots hold: the composite action files and the
-// symbolic links. No directory is skipped inside a root (a composite action
-// below a node_modules directory is still a composite action), and a symbolic
-// link (a root itself, a directory or a file) is reported and never followed.
+// What the action scan covers: the action files and the symbolic links in the
+// action search roots, plus the repository root's own action file. No directory
+// is skipped inside a root (an action below a node_modules directory is still
+// scanned), and a symbolic link (a root itself, a directory or a file, or a
+// root-level file named like an action file) is reported and never followed.
 // An absent root contributes nothing: the repository ships no actions there.
 function scanActionRoots(root) {
   const actions = [];
   const symlinks = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!isActionFileName(entry.name)) continue;
+    if (entry.isSymbolicLink()) symlinks.push(entry.name);
+    else if (entry.isFile()) actions.push(entry.name);
+  }
   for (const dir of ACTION_SEARCH_ROOTS) {
     const stat = lstatSync(path.join(root, dir), { throwIfNoEntry: false });
     if (stat === undefined) continue;
@@ -826,18 +855,19 @@ function scanActionRoots(root) {
       continue;
     }
     const tree = walkTree(root, { relDir: dir, skipped: new Set() });
-    actions.push(...tree.files.filter((rel) => ACTION_FILE.test(rel) && path.posix.dirname(rel) !== WORKFLOWS_DIRECTORY));
+    actions.push(...tree.files.filter((rel) => isActionFileName(path.posix.basename(rel)) && path.posix.dirname(rel) !== WORKFLOWS_DIRECTORY));
     symlinks.push(...tree.symlinks);
   }
   return { actions: [...new Set(actions)].sort(), symlinks: [...new Set(symlinks)].sort() };
 }
 
-// Relative paths (forward slashes, sorted, unique) of every composite action
-// file, named action.yml or action.yaml in any case, found recursively under
-// each of ACTION_SEARCH_ROOTS (<root>/actions and <root>/.github), with no
-// directory skipped. A file directly in .github/workflows is a workflow, not an
-// action, so it is omitted (one nested deeper still counts). A symbolic link is
-// never listed (see scanActionRoots).
+// Relative paths (forward slashes, sorted, unique) of every action file, named
+// action.yml or action.yaml in any case (ACTION_FILE_NAMES): the one directly in
+// <root> itself, and those found recursively under each of ACTION_SEARCH_ROOTS
+// (<root>/actions and <root>/.github), with no directory skipped. A file
+// directly in .github/workflows is a workflow, not an action, so it is omitted
+// (one nested deeper still counts). A symbolic link is never listed (see
+// scanActionRoots).
 export function listActionFiles(root) {
   return scanActionRoots(root).actions;
 }
@@ -878,7 +908,7 @@ export function checkRepository(root, { releaseBotLogin } = {}) {
   }
   const { actions, symlinks } = scanActionRoots(root);
   for (const rel of symlinks) {
-    violations.push(violation(rel, "symlink-in-action-roots", `${rel} is a symbolic link under ${ACTION_SEARCH_ROOTS.map((dir) => `${dir}/`).join(" or ")}, which the action scan never follows; replace it with the real file or directory`));
+    violations.push(violation(rel, "symlink-in-action-roots", `${rel} is a symbolic link in the action scan (the repository root's action file, or anything under ${ACTION_SEARCH_ROOTS.map((dir) => `${dir}/`).join(" or ")}), which the scan never follows; replace it with the real file or directory`));
   }
   for (const rel of actions) {
     violations.push(...checkAction(rel, readFileSync(path.join(root, rel), "utf8")));
