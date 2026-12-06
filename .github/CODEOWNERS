@@ -2,7 +2,11 @@
 * @matthew-dresden
 
 # Critical paths are listed explicitly so a future change to the default
-# rule can never silently drop review of them.
+# rule can never silently drop review of them. The two scripts are the policy
+# gate itself (the checks and the CLI that CI runs), so they are pinned by exact
+# path. CODEOWNERS is last-match-wins: keep every line below the "*" rule.
 /.github/** @matthew-dresden
 /infra/** @matthew-dresden
 /actions/** @matthew-dresden
+/scripts/workflow-policy.mjs @matthew-dresden
+/scripts/check-workflows.mjs @matthew-dresden

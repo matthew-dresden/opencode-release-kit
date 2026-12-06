@@ -1,7 +1,7 @@
 // Shared fixtures for the policy tests: a known-good workflow builder, the
 // independently hard-coded expected policy lists, and scratch-repository
 // helpers. Not a test file (it does not match tests/*.test.mjs).
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,42 @@ export const SHA = "0123456789abcdef0123456789abcdef01234567";
 // Hard-coded on purpose: the policy exports are asserted against these
 // literals, so dropping an entry from the policy is caught by a test.
 export const EXPECTED_REQUIRED_WORKFLOWS = ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml"];
+
+// The status-check names the branch ruleset requires, by the workflow file that
+// must emit them (a job emits its `name:`, else its job id; a matrix name is
+// expanded over the matrix values).
+export const EXPECTED_REQUIRED_WORKFLOW_CHECKS = {
+  "ci.yml": ["pr-title", "lint", "test", "license-check", "workflow-policy", "version-immutability"],
+  "actionlint.yml": ["actionlint"],
+  "security.yml": ["gitleaks secret scan"],
+  "codeql.yml": ["analyze (javascript-typescript)", "analyze (actions)"],
+};
+
+// Directories CODEOWNERS must own with an explicit line, and the two files that
+// are the policy gate itself (pinned by exact path only).
+export const EXPECTED_CODEOWNERS_CRITICAL_PATHS = [".github", "actions", "infra"];
+export const EXPECTED_CODEOWNERS_CRITICAL_FILES = ["scripts/check-workflows.mjs", "scripts/workflow-policy.mjs"];
+
+// The concrete paths whose effective CODEOWNERS owner the policy simulates (it
+// evaluates every rule, last match wins, for each of them): the gate scripts,
+// CODEOWNERS itself, every required workflow file, the package files, and one
+// representative probe path under each critical directory. The probe segment
+// is the name the probe paths use.
+export const EXPECTED_CODEOWNERS_PROBE = "probe";
+export const EXPECTED_CODEOWNERS_SIMULATED_PATHS = [
+  ".github/CODEOWNERS",
+  ".github/probe",
+  ".github/workflows/actionlint.yml",
+  ".github/workflows/ci.yml",
+  ".github/workflows/codeql.yml",
+  ".github/workflows/security.yml",
+  "actions/probe/action.yml",
+  "infra/probe",
+  "package-lock.json",
+  "package.json",
+  "scripts/check-workflows.mjs",
+  "scripts/workflow-policy.mjs",
+];
 
 export const EXPECTED_GOVERNANCE_FILES = [
   ".editorconfig",
@@ -37,12 +73,39 @@ export const EXPECTED_GOVERNANCE_FILES = [
   "scripts/security/scan-history.sh",
 ];
 
-// The triggers that run with the base repository's secrets and a write-capable
-// token while being triggerable from fork content, and the workflow file base
-// names the owner approved for them (none today; growing it is a reviewed,
+// The triggers that run in the base repository's context (for most the default
+// branch, for pull_request_target the PR base branch) with its secrets and a
+// write-capable token (P) AND can be caused by, or carry free text from, an
+// outside actor who is not a repository collaborator (Q).
+// pull_request_review and pull_request_review_comment (same-repository runs get
+// secrets but run on the PR merge ref, so P is not met as defined) and
+// repository_dispatch (P holds; Q fails because sending needs write access, but
+// client_payload is free text) are denied defensively. Also the workflow file
+// base names the owner approved for them (none today; growing it is a reviewed,
 // owner-approved change, like the gitleaks baseline).
-export const EXPECTED_PRIVILEGED_TRIGGERS = ["pull_request_target", "workflow_run"];
+export const EXPECTED_PRIVILEGED_TRIGGERS = [
+  "pull_request_target",
+  "workflow_run",
+  "issue_comment",
+  "issues",
+  "discussion",
+  "discussion_comment",
+  "pull_request_review",
+  "pull_request_review_comment",
+  "repository_dispatch",
+  "gollum",
+  "fork",
+  "watch",
+];
 export const EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST = [];
+
+// The directories (relative to the repository root) searched, recursively, for
+// composite action files named action.yml or action.yaml in any case.
+export const EXPECTED_ACTION_SEARCH_ROOTS = ["actions", ".github"];
+
+// The file names (matched in any case) of a composite action: found under the
+// action search roots at any depth, and directly in the repository root.
+export const EXPECTED_ACTION_FILE_NAMES = ["action.yml", "action.yaml"];
 
 // The string the policy forbids in any file, assembled at runtime so this
 // repository never contains it literally.
@@ -63,6 +126,13 @@ export function makeTempDir(label) {
 export function writeRepoFile(root, relPath, content) {
   mkdirSync(path.dirname(path.join(root, relPath)), { recursive: true });
   writeFileSync(path.join(root, relPath), content);
+}
+
+// A symbolic link at <root>/<relPath> pointing at `target` (taken relative to the
+// link's directory, as symlinkSync does); its parent directories are created.
+export function symlinkAt(root, target, relPath) {
+  mkdirSync(path.dirname(path.join(root, relPath)), { recursive: true });
+  symlinkSync(target, path.join(root, relPath));
 }
 
 // A scratch repository holding exactly what checkRepository reads: the real
@@ -135,3 +205,11 @@ runs:
       ${steps}
 `;
 }
+
+// A composite action that breaks one step rule (a run step without shell), and
+// the same action made compliant.
+export const badAction = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
+export const goodAction = compositeAction(joinSteps(runScript("echo hi")));
+
+// "<file>:<rule>" for each violation, in order.
+export const located = (violations) => violations.map((v) => `${v.file}:${v.rule}`);

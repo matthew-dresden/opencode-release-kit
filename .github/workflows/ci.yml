@@ -104,17 +104,21 @@ jobs:
 
       - name: Workflow and governance policy over the real files
         shell: bash
+        env:
+          RELEASE_BOT_LOGIN: ${{ vars.RELEASE_BOT_LOGIN }}
         run: npm run check:workflows
 
       - name: Workflow policy tests (positive and negative fixtures)
         shell: bash
-        run: node --test tests/workflow-policy.test.mjs tests/workflow-policy-repo.test.mjs tests/check-workflows-cli.test.mjs
+        run: node --test tests/workflow-policy.test.mjs tests/workflow-policy-repo.test.mjs tests/check-workflows-cli.test.mjs tests/codeowners-matcher.test.mjs
 
   version-immutability:
     # Release-bot PRs are exempt: the release pipeline owns the version field.
     # The identity comes from the RELEASE_BOT_LOGIN repo variable and the gate
     # is fail-closed: when the variable is unset, the exemption matches
-    # nobody and the check runs on every PR.
+    # nobody and the check runs on every PR. The workflow-policy job validates
+    # the value (unset, or a GitHub App bot login ending in "[bot]"); a human
+    # login set there is reported as a release-bot-login violation.
     if: github.event.pull_request.user.login != vars.RELEASE_BOT_LOGIN
     runs-on: ubuntu-latest
     timeout-minutes: 10
