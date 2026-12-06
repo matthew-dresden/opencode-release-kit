@@ -1654,7 +1654,7 @@ describe("an action-named file directly in .github/workflows: a workflow, and al
     for (const rel of ["actions/x/action.yml", ".github/actions/x/action.yml", ".github/workflows/sub/action.yml", ".github/action.yml", "action.yml", "ACTION.YAML"]) {
       const dir = scratchRepo();
       writeRepoFile(dir, rel, "name: x\n");
-      assert.throws(() => checkRepository(dir), new RegExp(`${rel.replace(/\./g, "\\.")}: action has no runs mapping`), rel);
+      assert.throws(() => checkRepository(dir), (error) => error.message.includes(`${rel}: action has no runs mapping`), rel);
     }
   });
 
