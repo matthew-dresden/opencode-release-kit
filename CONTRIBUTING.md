@@ -36,7 +36,8 @@ Workflows **only** get the job rules:
 - permissions declared; no write scope at the workflow top level; no `write-all`,
 - GitHub-hosted runner labels only (a `${{ matrix.x }}` runner is resolved against the literal matrix values); no `secrets: inherit`,
 - container and service images pinned by `@sha256:` digest,
-- no `pull_request_target` or `workflow_run` trigger: both are denied by default (use `pull_request`); only an owner-approved `PRIVILEGED_TRIGGER_ALLOWLIST` entry (empty today, a reviewed change like the gitleaks baseline) permits one, and even then no checkout, `gh pr checkout` or PR-ref `git fetch`/`checkout` of PR-controlled code,
+- no privileged-context trigger (`pull_request_target`, `workflow_run`, `issue_comment`, `issues`, `discussion`, `discussion_comment`, `pull_request_review`, `pull_request_review_comment`, `repository_dispatch`, `gollum`, `fork`, `watch`): all are denied by default (use `pull_request`; the README lists the criterion and the events deliberately left out); only an owner-approved `PRIVILEGED_TRIGGER_ALLOWLIST` entry (empty today, a reviewed change like the gitleaks baseline) permits one, and even then no checkout, `gh pr checkout` or PR-ref `git fetch`/`checkout` of PR-controlled code (rule `privileged-trigger-checkout`),
+- an unreadable `on` (missing, empty, or a non-string list entry) makes the policy throw an error naming the file, and no `<<` merge key in `on` (spell the triggers out),
 - `actionlint.yml` has no `paths` filter, so the required check always reports.
 
 Repository files:

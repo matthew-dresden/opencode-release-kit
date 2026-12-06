@@ -571,7 +571,7 @@ describe("event-interpolation-in-run", () => {
   });
 });
 
-describe("pull-request-target-checkout", () => {
+describe("privileged-trigger-checkout", () => {
   // This block tests the checkout rules alone, so the fixture is approved for the privileged trigger.
   const checkApproved = (text) => checkWorkflow("fixture.yml", text, APPROVED);
   const rulesOf = (text) => checkApproved(text).map((v) => v.rule);
@@ -602,8 +602,8 @@ describe("pull-request-target-checkout", () => {
         const quoted = ref.includes('"') ? `'${ref}'` : `"${ref}"`;
         const text = workflow({ on, checkoutWith: `with:\n          persist-credentials: false\n          ref: ${quoted}` });
         const violations = checkApproved(text);
-        assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
-        assertViolation(violations, "pull-request-target-checkout", ref);
+        assert.deepEqual(violations.map((v) => v.rule), ["privileged-trigger-checkout"]);
+        assertViolation(violations, "privileged-trigger-checkout", ref);
       });
     }
   }
@@ -619,8 +619,8 @@ describe("pull-request-target-checkout", () => {
         checkoutWith: `with:\n          persist-credentials: false\n          repository: "${repository}"`,
       });
       const violations = checkApproved(text);
-      assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
-      assertViolation(violations, "pull-request-target-checkout", repository);
+      assert.deepEqual(violations.map((v) => v.rule), ["privileged-trigger-checkout"]);
+      assertViolation(violations, "privileged-trigger-checkout", repository);
     });
   }
 
@@ -630,7 +630,7 @@ describe("pull-request-target-checkout", () => {
       checkoutUses: `Actions/Checkout@${SHA} # v1.2.3`,
       checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.head_ref }}"',
     });
-    assert.deepEqual(rulesOf(text), ["pull-request-target-checkout"]);
+    assert.deepEqual(rulesOf(text), ["privileged-trigger-checkout"]);
   });
 
   it("flags every offending checkout step", () => {
@@ -640,7 +640,7 @@ describe("pull-request-target-checkout", () => {
       checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.head_ref }}"',
       steps: bad,
     });
-    assert.deepEqual(rulesOf(text), ["pull-request-target-checkout", "pull-request-target-checkout"]);
+    assert.deepEqual(rulesOf(text), ["privileged-trigger-checkout", "privileged-trigger-checkout"]);
   });
 
   const allowed = [
@@ -753,6 +753,152 @@ describe("privileged-trigger", () => {
     assert.deepEqual(rulesOf(text), []);
   });
 
+  // One plausible configuration block per trigger (a trigger without real
+  // filters gets an empty mapping), so the mapping-with-configuration form is
+  // exercised for every denied trigger.
+  const CONFIGURED = {
+    pull_request_target: "types: [opened]",
+    workflow_run: "workflows: [CI]\n    types: [completed]",
+    issue_comment: "types: [created]",
+    issues: "types: [opened]",
+    discussion: "types: [created]",
+    discussion_comment: "types: [created]",
+    pull_request_review: "types: [submitted]",
+    pull_request_review_comment: "types: [created]",
+    repository_dispatch: "types: [deploy]",
+    gollum: "{}",
+    fork: "{}",
+    watch: "types: [started]",
+  };
+  const mixedCase = (trigger) => trigger.split("_").map((word) => `${word[0].toUpperCase()}${word.slice(1)}`).join("_");
+
+  describe("every denied trigger, in every form", () => {
+    it("has a configuration block for exactly the expected triggers", () => {
+      assert.deepEqual(Object.keys(CONFIGURED), EXPECTED_PRIVILEGED_TRIGGERS);
+    });
+
+    for (const trigger of EXPECTED_PRIVILEGED_TRIGGERS) {
+      const configured = CONFIGURED[trigger].startsWith("{") ? ` ${CONFIGURED[trigger]}` : `\n    ${CONFIGURED[trigger]}`;
+      const forms = [
+        ["a string", `on: ${trigger}`],
+        ["a flow list", `on: [${trigger}]`],
+        ["a block list", `on:\n  - ${trigger}`],
+        ["a mapping key with a null value", `on:\n  ${trigger}:`],
+        ["a mapping key with configuration", `on:\n  ${trigger}:${configured}`],
+        ["a mixed-case spelling", `on: ${mixedCase(trigger)}`],
+        ["a mixed-case mapping key", `on:\n  ${mixedCase(trigger)}:`],
+        ["a flow list mixed with an allowed trigger", `on: [push, ${trigger}]`],
+      ];
+      for (const [form, on] of forms) {
+        it(`denies ${trigger} as ${form}, once, naming it`, () => {
+          assert.notEqual(mixedCase(trigger), trigger);
+          const violations = checkWorkflow("fixture.yml", workflow({ on }));
+          assert.deepEqual(violations.map((v) => v.rule), ["privileged-trigger"], JSON.stringify(violations));
+          const { message, file } = violations[0];
+          assert.equal(file, "fixture.yml");
+          assert.ok(message.includes(`"${trigger}"`), message);
+          assert.ok(message.includes("fixture.yml"), message);
+          assert.ok(message.includes('"pull_request"') && message.includes("no secrets, read-only token for forks"), message);
+          assert.ok(message.includes("owner") && message.includes("PRIVILEGED_TRIGGER_ALLOWLIST"), message);
+        });
+      }
+
+      it(`permits ${trigger} for a file whose base name is allowlisted`, () => {
+        assert.deepEqual(checkWorkflow("approved.yml", workflow({ on: `on: [${trigger}]` }), { privilegedAllowlist: ["approved.yml"] }), []);
+      });
+
+      it(`flags gh pr checkout in an allowlisted ${trigger} workflow`, () => {
+        const text = workflow({ on: `on: [${trigger}]`, steps: runScript("gh pr checkout 1", { name: "fetch" }) });
+        const violations = checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] });
+        assert.deepEqual(violations.map((v) => v.rule), ["privileged-trigger-checkout"]);
+        assertViolation(violations, "privileged-trigger-checkout", "in a workflow with a privileged trigger");
+      });
+    }
+
+    it("reports several denied triggers once each, in PRIVILEGED_TRIGGERS order", () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ on: "on: [watch, issues, workflow_run, fork, pull_request_target, issues]" }));
+      assert.deepEqual(violations.map((v) => v.rule), ["privileged-trigger", "privileged-trigger", "privileged-trigger", "privileged-trigger", "privileged-trigger"]);
+      assert.deepEqual(violations.map((v) => /"([a-z_]+)"/.exec(v.message)[1]), ["pull_request_target", "workflow_run", "issues", "fork", "watch"]);
+    });
+
+    for (const name of ["issues_x", "my_fork", "watching", "issue_comments", "discussions", "forks", "gollum_page"]) {
+      it(`allows ${name}, which merely contains a denied name`, () => {
+        assert.deepEqual(rulesOf(workflow({ on: `on: [${name}]` })), []);
+      });
+    }
+
+    for (const trigger of ["pull_request", "push", "workflow_dispatch", "workflow_call", "schedule", "merge_group", "check_run", "status"]) {
+      it(`allows ${trigger}`, () => {
+        assert.deepEqual(rulesOf(workflow({ on: `on:\n  ${trigger}:` })), []);
+        assert.deepEqual(rulesOf(workflow({ on: `on: [${trigger}]` })), []);
+      });
+    }
+  });
+
+  describe("YAML merge keys in on", () => {
+    const BASE = "x-base: &base\n  pull_request_target:\n";
+    const rulesOfOn = (on, options) => checkWorkflow("fixture.yml", workflow({ on }), options).map((v) => v.rule);
+
+    it("flags a merge key alone, telling the author to spell the triggers out", () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ on: "x-base: &base\n  pull_request:\non:\n  <<: *base" }));
+      assert.deepEqual(violations.map((v) => v.rule), ["on-merge-key"]);
+      assert.equal(violations[0].file, "fixture.yml");
+      assert.ok(violations[0].message.includes("fixture.yml"), violations[0].message);
+      assert.ok(violations[0].message.includes("spell the triggers out"), violations[0].message);
+      assert.ok(violations[0].message.includes("no merge keys"), violations[0].message);
+    });
+
+    it("flags a merge of an unprivileged mapping with on-merge-key only", () => {
+      assert.deepEqual(rulesOfOn("x-base: &base\n  pull_request:\non:\n  <<: *base\n  push:"), ["on-merge-key"]);
+    });
+
+    it("evaluates the triggers a merge contributes: on-merge-key and privileged-trigger", () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ on: `${BASE}on:\n  <<: *base\n  push:` }));
+      assert.deepEqual(violations.map((v) => v.rule), ["on-merge-key", "privileged-trigger"]);
+      assert.ok(violations[1].message.includes('"pull_request_target"'), violations[1].message);
+    });
+
+    it("evaluates a list of merged aliases", () => {
+      const on = "x-a: &a\n  pull_request_target:\nx-b: &b\n  issues:\n    types: [opened]\non:\n  <<: [*a, *b]\n  push:";
+      const violations = checkWorkflow("fixture.yml", workflow({ on }));
+      assert.deepEqual(violations.map((v) => v.rule), ["on-merge-key", "privileged-trigger", "privileged-trigger"]);
+      assert.deepEqual(violations.slice(1).map((v) => /"([a-z_]+)"/.exec(v.message)[1]), ["pull_request_target", "issues"]);
+    });
+
+    it("evaluates an inline merged mapping", () => {
+      assert.deepEqual(rulesOfOn("on:\n  <<: {workflow_run: null}"), ["on-merge-key", "privileged-trigger"]);
+    });
+
+    it("evaluates a merge reached through an alias for the whole on mapping, and nested merges", () => {
+      const on = "x-inner: &inner\n  fork:\nx-on: &o\n  <<: *inner\n  push:\non: *o";
+      assert.deepEqual(rulesOfOn(on), ["on-merge-key", "privileged-trigger"]);
+    });
+
+    it("does not loop on an alias cycle in a merge", () => {
+      assert.deepEqual(rulesOfOn("on: &o\n  push:\n  <<: *o"), ["on-merge-key"]);
+    });
+
+    it("the checkout rule sees the triggers a merge contributes", () => {
+      const text = workflow({ on: `${BASE}on:\n  <<: *base\n  push:`, steps: runScript("gh pr checkout 1", { name: "fetch" }) });
+      const rules = checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] }).map((v) => v.rule);
+      assert.deepEqual(rules, ["on-merge-key", "privileged-trigger-checkout"]);
+    });
+
+    it("an allowlist does not exempt a merge key", () => {
+      const text = workflow({ on: `${BASE}on:\n  <<: *base` });
+      assert.deepEqual(checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] }).map((v) => v.rule), ["on-merge-key"]);
+    });
+
+    it("does not flag a merge key elsewhere (a job env)", () => {
+      const text = workflow({ on: "x-env: &e\n  A: b\non: push", jobExtra: "env:\n      <<: *e" });
+      assert.deepEqual(rulesOf(text), []);
+    });
+
+    it("does not flag a trigger named like a merge key's neighbours", () => {
+      assert.deepEqual(rulesOfOn("on:\n  push:\n  pull_request:"), []);
+    });
+  });
+
   describe("owner-approved allowlist", () => {
     const check = (file, on, privilegedAllowlist) => checkWorkflow(file, workflow({ on }), { privilegedAllowlist });
     const rulesFor = (...args) => check(...args).map((v) => v.rule);
@@ -809,7 +955,7 @@ describe("privileged-trigger", () => {
         steps: runScript("gh pr checkout 1", { name: "fetch" }),
       });
       const violations = checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] });
-      assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout", "pull-request-target-checkout"]);
+      assert.deepEqual(violations.map((v) => v.rule), ["privileged-trigger-checkout", "privileged-trigger-checkout"]);
     });
 
     it("the same workflow under a name that is not allowlisted gets the trigger violation too", () => {
@@ -818,7 +964,7 @@ describe("privileged-trigger", () => {
         checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.event.pull_request.head.sha }}"',
       });
       const violations = checkWorkflow("other.yml", text, { privilegedAllowlist: ["approved.yml"] });
-      assert.deepEqual(violations.map((v) => v.rule).sort(), ["privileged-trigger", "pull-request-target-checkout"]);
+      assert.deepEqual(violations.map((v) => v.rule).sort(), ["privileged-trigger", "privileged-trigger-checkout"]);
     });
 
     it("the checkout rules apply to an upper-case spelling of the trigger as well", () => {
@@ -826,7 +972,7 @@ describe("privileged-trigger", () => {
         on: "on: WORKFLOW_RUN",
         checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.event.workflow_run.head_sha }}"',
       });
-      assert.deepEqual(checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] }).map((v) => v.rule), ["pull-request-target-checkout"]);
+      assert.deepEqual(checkWorkflow("approved.yml", text, { privilegedAllowlist: ["approved.yml"] }).map((v) => v.rule), ["privileged-trigger-checkout"]);
     });
   });
 });
@@ -1165,11 +1311,46 @@ describe("checkWorkflow input handling", () => {
     ["an explicit null on", "on: null\n"],
     ["a number on", "on: 7\n"],
     ["a boolean on", "on: true\n"],
+    ["an empty list", "on: []\n"],
+    ["an empty mapping", "on: {}\n"],
+    ["an empty string", 'on: ""\n'],
+    ["a whitespace-only string", 'on: "   "\n'],
+    ["a merge of nothing into an otherwise empty mapping", "on:\n  <<: []\n"],
   ];
   for (const [name, on] of noReadableTrigger) {
     it(`fails loudly, naming the file, on ${name}`, () => {
       const text = `name: x\n${on}permissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n`;
       assert.throws(() => checkWorkflow("trigger.yml", text), /trigger\.yml: workflow has no readable "on" trigger \(string, list or mapping\)/);
+    });
+  }
+
+  // A list entry that is not a non-empty string used to be String()-coerced, so
+  // [{pull_request_target: null}] became "[object Object]" and hid the trigger.
+  const badListEntries = [
+    ["a number", "on: [push, 7]\n"],
+    ["a boolean", "on: [push, true]\n"],
+    ["a null", "on: [push, null]\n"],
+    ["an empty string", 'on: [push, ""]\n'],
+    ["a mapping", "on: [{pull_request_target: null}]\n"],
+    ["a nested list", "on: [[pull_request_target]]\n"],
+    ["a null in a block list", "on:\n  - push\n  -\n"],
+  ];
+  for (const [name, on] of badListEntries) {
+    it(`fails loudly, naming the file, on a list entry that is ${name}`, () => {
+      const text = `name: x\n${on}permissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n`;
+      assert.throws(() => checkWorkflow("trigger.yml", text), /trigger\.yml: /);
+    });
+  }
+
+  it("says which on shape was unreadable for a list entry", () => {
+    const text = "name: x\non: [{pull_request_target: null}]\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n";
+    assert.throws(() => checkWorkflow("trigger.yml", text), /trigger\.yml: workflow "on" list holds an entry that is not a non-empty string/);
+  });
+
+  for (const [name, value] of [["a scalar", "5"], ["null", ""], ["a list holding a scalar", "[5]"], ["a string", "text"]]) {
+    it(`fails loudly, naming the file, on a merge key holding ${name}`, () => {
+      const text = `name: x\non:\n  push:\n  <<: ${value}\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n`;
+      assert.throws(() => checkWorkflow("trigger.yml", text), /trigger\.yml: workflow "on" merge key "<<" must hold a mapping or a list of mappings/);
     });
   }
 
@@ -1254,7 +1435,7 @@ describe("unpinned-container-image", () => {
   });
 });
 
-describe("pull_request_target / workflow_run: derived refs and run bodies", () => {
+describe("privileged triggers: derived refs and run bodies", () => {
   // This block tests the checkout rules alone, so the fixture is approved for the privileged trigger.
   const checkApproved = (text) => checkWorkflow("fixture.yml", text, APPROVED);
   const rulesOf = (text) => checkApproved(text).map((v) => v.rule);
@@ -1268,10 +1449,10 @@ describe("pull_request_target / workflow_run: derived refs and run bodies", () =
       for (const key of ["ref", "repository"]) {
         it(`flags ${key}: \${{ ${expression} }} (cannot be proven not to be PR-controlled)`, () => {
           const violations = checkApproved(workflow({ on, checkoutWith: checkoutWith(key, `\${{ ${expression} }}`) }));
-          assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
-          assertViolation(violations, "pull-request-target-checkout", expression);
-          assertViolation(violations, "pull-request-target-checkout", `takes the ${key} `);
-          assertViolation(violations, "pull-request-target-checkout", "in a pull_request_target/workflow_run workflow");
+          assert.deepEqual(violations.map((v) => v.rule), ["privileged-trigger-checkout"]);
+          assertViolation(violations, "privileged-trigger-checkout", expression);
+          assertViolation(violations, "privileged-trigger-checkout", `takes the ${key} `);
+          assertViolation(violations, "privileged-trigger-checkout", "in a workflow with a privileged trigger");
         });
       }
     }
@@ -1319,10 +1500,10 @@ describe("pull_request_target / workflow_run: derived refs and run bodies", () =
     for (const [name, script] of forbiddenRuns) {
       it(`flags ${name} in a ${on.includes("workflow_run") ? "workflow_run" : "pull_request_target"} run body`, () => {
         const violations = checkApproved(workflow({ on, steps: runScript(script, { name: "fetch" }) }));
-        const hit = violations.find((v) => v.rule === "pull-request-target-checkout");
+        const hit = violations.find((v) => v.rule === "privileged-trigger-checkout");
         assert.ok(hit, JSON.stringify(violations));
         assert.ok(hit.message.includes('"fetch"'), hit.message);
-        assert.ok(hit.message.includes("in a pull_request_target/workflow_run workflow"), hit.message);
+        assert.ok(hit.message.includes("in a workflow with a privileged trigger"), hit.message);
       });
     }
   }
@@ -1344,7 +1525,7 @@ describe("pull_request_target / workflow_run: derived refs and run bodies", () =
     for (const [name, template] of wrappers) {
       it(`flags ${command} after ${name}`, () => {
         const violations = checkApproved(workflow({ on: PRT, steps: runScript(template.replace("CMD", cmd), { name: "fetch" }) }));
-        assert.ok(violations.some((v) => v.rule === "pull-request-target-checkout"), JSON.stringify(violations));
+        assert.ok(violations.some((v) => v.rule === "privileged-trigger-checkout"), JSON.stringify(violations));
       });
     }
   }

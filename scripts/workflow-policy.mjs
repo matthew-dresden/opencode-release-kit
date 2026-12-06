@@ -8,12 +8,15 @@
 // Every checker returns an array of violations
 //   { file, rule, message }
 // and throws (fail fast) when its input cannot be interpreted at all, so an
-// unparseable workflow can never read as "no violations".
+// unparseable workflow can never read as "no violations". That includes a
+// workflow whose `on` cannot be read (missing, empty, or holding a list entry
+// that is not a non-empty string): the error names the file.
 //
 // Scope: every .github/workflows/*.y(a)ml file and every composite action
 // (actions/**/action.y(a)ml) gets the step rules (pins, shell, injection,
 // checkout credentials, curl hardening); workflows additionally get the
-// job-level rules (permissions, runners, secrets, privileged triggers).
+// job-level rules (permissions, runners, secrets, privileged triggers, merge
+// keys in `on`).
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
@@ -53,16 +56,41 @@ export const REQUIRED_DEPENDABOT_ECOSYSTEMS = ["github-actions", "npm"];
 // Paths CODEOWNERS must name explicitly (beyond the `*` default).
 export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions"];
 
-// Triggers that run with the base repository's secrets and a write-capable
-// token while being triggerable from fork content. A workflow using one is
-// denied unless its file base name is in the allowlist below.
-export const PRIVILEGED_TRIGGERS = ["pull_request_target", "workflow_run"];
+// Triggers denied by default. Selection criterion: the event runs in the base
+// repository's default-branch context, with its secrets and a write-capable
+// token, AND is triggerable by, or carries free text authored by, an actor
+// without write access (a fork contributor, an issue or comment author, a
+// repository_dispatch client_payload sender, a wiki editor, any GitHub user for
+// fork and watch). A workflow using one is denied unless its file base name is
+// in the allowlist below.
+// Deliberately NOT denied: pull_request (fork-safe: no secrets, read-only
+// token); push, create, delete, release, workflow_dispatch, workflow_call,
+// schedule and merge_group (they need write access or are not externally
+// triggerable); check_run, check_suite, status, deployment_status and
+// registry_package (produced by apps and CI, not by outside actors).
+export const PRIVILEGED_TRIGGERS = [
+  "pull_request_target",
+  "workflow_run",
+  "issue_comment",
+  "issues",
+  "discussion",
+  "discussion_comment",
+  "pull_request_review",
+  "pull_request_review_comment",
+  "repository_dispatch",
+  "gollum",
+  "fork",
+  "watch",
+];
 
 // Workflow file base names under .github/workflows that the owner approved for
 // a privileged trigger. EMPTY today. Growing it is an owner-approved, reviewed
 // change, exactly like the gitleaks baseline; it is never a way to silence a
 // finding, and an allowlisted workflow is still subject to the checkout rules.
 export const PRIVILEGED_TRIGGER_ALLOWLIST = [];
+
+// YAML merge key: it can pull triggers into `on` through an alias.
+const MERGE_KEY = "<<";
 
 const GITLEAKS_BASELINE_FILE = ".gitleaks-baseline.json";
 const GITLEAKS_CONFIG_FILE = ".gitleaks.toml";
@@ -144,14 +172,48 @@ function parseYamlDocument(file, text) {
   return document;
 }
 
-// The trigger names a workflow's `on` holds (string, list or mapping form).
-// Fails fast on anything else: a workflow without a readable trigger must never
-// read as "no privileged trigger".
+function unreadableTrigger(file) {
+  return new Error(`${file}: workflow has no readable "on" trigger (string, list or mapping)`);
+}
+
+// The sources a merge key's value names: one mapping or a list of mappings.
+function mergeSources(file, value) {
+  const sources = Array.isArray(value) ? value : [value];
+  if (!sources.every(isMapping)) {
+    throw new Error(`${file}: workflow "on" merge key "${MERGE_KEY}" must hold a mapping or a list of mappings`);
+  }
+  return sources;
+}
+
+// The keys of an `on` mapping, with the keys contributed through merge keys
+// expanded (`seen` guards against an alias cycle).
+function mappingTriggerNames(file, mapping, seen) {
+  if (seen.has(mapping)) return [];
+  seen.add(mapping);
+  return Object.entries(mapping).flatMap(([key, value]) =>
+    key === MERGE_KEY ? mergeSources(file, value).flatMap((source) => mappingTriggerNames(file, source, seen)) : [key],
+  );
+}
+
+function listTriggerName(file, entry) {
+  if (typeof entry !== "string" || entry.trim() === "") {
+    throw new Error(`${file}: workflow "on" list holds an entry that is not a non-empty string (found: ${JSON.stringify(entry)})`);
+  }
+  return entry;
+}
+
+// The trigger names a workflow's `on` holds (string, list or mapping form,
+// merge keys expanded). Fails fast on anything else, and on an empty string,
+// list or mapping: a workflow without a readable trigger must never read as
+// "no privileged trigger".
 function triggerNames(file, on) {
-  if (typeof on === "string") return [on];
-  if (Array.isArray(on)) return on.map(String);
-  if (isMapping(on)) return Object.keys(on);
-  throw new Error(`${file}: workflow has no readable "on" trigger (string, list or mapping)`);
+  let names;
+  if (typeof on === "string") names = [on];
+  else if (Array.isArray(on)) names = on.map((entry) => listTriggerName(file, entry));
+  else if (isMapping(on)) names = mappingTriggerNames(file, on, new Set());
+  else throw unreadableTrigger(file);
+  if (names.length === 0 || names.some((name) => name.trim() === "")) throw unreadableTrigger(file);
+  return names;
 }
 
 // The privileged triggers a workflow uses, in PRIVILEGED_TRIGGERS order, each
@@ -377,41 +439,50 @@ function checkSecretsInherit(file, doc) {
     .map(([jobId]) => violation(file, "secrets-inherit", `job "${jobId}" passes "secrets: inherit"; pass only the secrets the called workflow needs`));
 }
 
-// Deny-by-default: these triggers run with the base repository's secrets and a
-// write-capable token while being triggerable from fork content. Only a
-// workflow file base name the owner put in the allowlist may use one.
+// A merge key in `on` can hide triggers behind an alias, so it is rejected; the
+// triggers it contributes are still evaluated by the rules below.
+function checkOnMergeKey(file, doc) {
+  triggerNames(file, doc.on);
+  if (!isMapping(doc.on) || !Object.hasOwn(doc.on, MERGE_KEY)) return [];
+  return [violation(file, "on-merge-key", `workflow ${file} uses a YAML merge key "${MERGE_KEY}" in "on", which can hide triggers behind an alias; spell the triggers out (no merge keys in "on")`)];
+}
+
+// Deny-by-default: these triggers run in the base repository's default-branch
+// context with its secrets and a write-capable token, and can be triggered by
+// (or carry text from) actors without write access. Only a workflow file base
+// name the owner put in the allowlist may use one.
 function checkPrivilegedTriggers(file, doc, privilegedAllowlist) {
   if (privilegedAllowlist.includes(path.basename(file))) return [];
   return privilegedTriggersIn(file, doc.on).map((trigger) =>
-    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which runs with the base repository's secrets and a write-capable token on fork-triggerable events; use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
+    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which runs in the base repository's default-branch context with its secrets and a write-capable token and can be triggered by actors without write access; use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
   );
 }
 
 // Defence in depth for an allowlisted workflow: it must still never check out
 // PR-controlled code.
-function checkPullRequestTarget(file, doc, entries) {
+function checkPrivilegedTriggerCheckout(file, doc, entries) {
   if (privilegedTriggersIn(file, doc.on).length === 0) return [];
   const violations = [];
-  const privileged = "in a pull_request_target/workflow_run workflow";
+  const privileged = "in a workflow with a privileged trigger";
   for (const { label, node } of entries) {
     if (isCheckout(node)) {
       const ref = String(node.with?.ref ?? "");
       const repository = String(node.with?.repository ?? "");
       if (PR_HEAD_REF.test(normalizeExpression(ref))) {
-        violations.push(violation(file, "pull-request-target-checkout", `${label} checks out the PR-controlled ref "${ref}" ${privileged}`));
+        violations.push(violation(file, "privileged-trigger-checkout", `${label} checks out the PR-controlled ref "${ref}" ${privileged}`));
       }
       if (PR_HEAD_REPOSITORY.test(normalizeExpression(repository))) {
-        violations.push(violation(file, "pull-request-target-checkout", `${label} checks out the PR head repository "${repository}" ${privileged}`));
+        violations.push(violation(file, "privileged-trigger-checkout", `${label} checks out the PR head repository "${repository}" ${privileged}`));
       }
       for (const [what, value] of [["ref", ref], ["repository", repository]]) {
         if (expressionsIn(value).some((expression) => matchesAny([DERIVED_CONTEXT], expression))) {
-          violations.push(violation(file, "pull-request-target-checkout", `${label} takes the ${what} "${value}" from an env/steps/needs value, which cannot be proven not to be PR-controlled ${privileged}`));
+          violations.push(violation(file, "privileged-trigger-checkout", `${label} takes the ${what} "${value}" from an env/steps/needs value, which cannot be proven not to be PR-controlled ${privileged}`));
         }
       }
     }
     for (const line of typeof node.run === "string" ? logicalLines(node.run) : []) {
       if (GH_PR_CHECKOUT.test(line) || (GIT_PR_COMMAND.test(line) && PR_HEAD_REF.test(normalizeExpression(line)))) {
-        violations.push(violation(file, "pull-request-target-checkout", `${label} fetches or checks out a PR head ${privileged}: ${line.trim()}`));
+        violations.push(violation(file, "privileged-trigger-checkout", `${label} fetches or checks out a PR head ${privileged}: ${line.trim()}`));
       }
     }
   }
@@ -459,8 +530,9 @@ export function checkWorkflow(file, text, { privilegedAllowlist = PRIVILEGED_TRI
     ...checkRunners(file, doc),
     ...checkContainerImages(file, doc),
     ...checkSecretsInherit(file, doc),
+    ...checkOnMergeKey(file, doc),
     ...checkPrivilegedTriggers(file, doc, privilegedAllowlist),
-    ...checkPullRequestTarget(file, doc, entries.filter((entry) => !entry.isJob)),
+    ...checkPrivilegedTriggerCheckout(file, doc, entries.filter((entry) => !entry.isJob)),
     ...checkActionlintTriggers(file, doc),
   ];
 }
