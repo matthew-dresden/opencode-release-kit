@@ -11,8 +11,17 @@ const script = path.join(REPO_ROOT, "scripts", "check-workflows.mjs");
 
 after(cleanupScratch);
 
-const run = (root, cwd = REPO_ROOT) =>
-  spawnSync(process.execPath, root ? [script, root] : [script], { cwd, encoding: "utf8" });
+// The child's environment is explicit: the caller's environment without
+// RELEASE_BOT_LOGIN, plus exactly what a case sets, so an ambient value never
+// leaks into a test.
+const childEnv = (extra = {}) => {
+  const env = { ...process.env };
+  delete env.RELEASE_BOT_LOGIN;
+  return { ...env, ...extra };
+};
+
+const run = (root, cwd = REPO_ROOT, env = childEnv()) =>
+  spawnSync(process.execPath, root ? [script, root] : [script], { cwd, encoding: "utf8", env });
 
 describe("check-workflows CLI", () => {
   it("defaults to the repository containing the script, whatever the cwd", () => {
@@ -74,6 +83,52 @@ describe("check-workflows CLI", () => {
     assert.match(result.stderr, /^  - \.github\/workflows\/codeql\.yml: \[required-workflow\] required workflow codeql\.yml is missing$/m);
     assert.match(result.stderr, /^  - SECURITY\.md: \[governance-file\] required file SECURITY\.md is missing$/m);
     assert.equal(result.stderr.trim().split("\n").length, 3);
+  });
+
+  describe("RELEASE_BOT_LOGIN", () => {
+    const withLogin = (value) => run(undefined, REPO_ROOT, childEnv({ RELEASE_BOT_LOGIN: value }));
+
+    it("exits 0 when the variable is unset (nobody is exempt)", () => {
+      const result = run(undefined, REPO_ROOT, childEnv());
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "");
+    });
+
+    it("exits 0 when the variable is empty (GitHub expands an unset repo variable to an empty string)", () => {
+      const result = withLogin("");
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "");
+    });
+
+    it("exits 0 for a GitHub App bot login", () => {
+      const result = withLogin("my-app[bot]");
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, `workflow policy: OK (${REPO_ROOT})\n`);
+    });
+
+    it("exits 1 with a [release-bot-login] line for a human login", () => {
+      const result = withLogin("matthew-dresden");
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(result.stderr, /^workflow policy FAILED with 1 violation\(s\):\n/);
+      assert.match(result.stderr, /^ {2}- RELEASE_BOT_LOGIN: \[release-bot-login\] .*"matthew-dresden"/m);
+      assert.equal(result.stdout, "");
+    });
+
+    it("exits 1 for a whitespace-padded bot login and keeps the report on one line", () => {
+      const result = withLogin("my-app[bot]\nextra");
+      assert.equal(result.status, 1, result.stdout);
+      assert.equal(result.stderr.trim().split("\n").length, 2);
+    });
+
+    it("validates the variable even for a root given as an argument, alongside other violations", () => {
+      const dir = scratchRepo();
+      rmSync(path.join(dir, "SECURITY.md"));
+      const result = run(dir, REPO_ROOT, childEnv({ RELEASE_BOT_LOGIN: "matthew-dresden" }));
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(result.stderr, /^workflow policy FAILED with 2 violation\(s\):\n/);
+      assert.match(result.stderr, /\[governance-file\]/);
+      assert.match(result.stderr, /\[release-bot-login\]/);
+    });
   });
 
   it("exits non-zero with a clear error when the workflows directory is missing", () => {

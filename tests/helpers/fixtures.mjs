@@ -13,6 +13,26 @@ export const SHA = "0123456789abcdef0123456789abcdef01234567";
 // literals, so dropping an entry from the policy is caught by a test.
 export const EXPECTED_REQUIRED_WORKFLOWS = ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml"];
 
+// The status-check names the branch ruleset requires, by the workflow file that
+// must emit them (a job emits its `name:`, else its job id; a matrix name is
+// expanded over the matrix values).
+export const EXPECTED_REQUIRED_WORKFLOW_CHECKS = {
+  "ci.yml": ["pr-title", "lint", "test", "license-check", "workflow-policy", "version-immutability"],
+  "actionlint.yml": ["actionlint"],
+  "security.yml": ["gitleaks secret scan"],
+  "codeql.yml": ["analyze (javascript-typescript)", "analyze (actions)"],
+};
+
+// Paths CODEOWNERS must own with an explicit line: the critical directories and
+// the two files that are the policy gate itself.
+export const EXPECTED_CODEOWNERS_CRITICAL_PATHS = [
+  ".github",
+  "actions",
+  "infra",
+  "scripts/check-workflows.mjs",
+  "scripts/workflow-policy.mjs",
+];
+
 export const EXPECTED_GOVERNANCE_FILES = [
   ".editorconfig",
   ".github/CODEOWNERS",

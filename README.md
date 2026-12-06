@@ -21,7 +21,7 @@ This repository currently ships the **foundation only**: governance files, the r
 | Path | State | What it is |
 |---|---|---|
 | `scripts/workflow-policy.mjs` | present | pure policy checks over workflow, composite-action and governance files |
-| `scripts/check-workflows.mjs` | present | CLI over the policy (`npm run check:workflows`) |
+| `scripts/check-workflows.mjs` | present | CLI over the policy (`npm run check:workflows`; reads the `RELEASE_BOT_LOGIN` environment variable, see below) |
 | `scripts/check-license.mjs` | present | Apache-2.0 LICENSE / NOTICE / `package.json` gate |
 | `scripts/security/` | present | gitleaks kit: hook installer, shared history scan, hook tests |
 | `tests/` | present | `node:test` suites (behavior tests, including negative fixtures) |
@@ -69,15 +69,15 @@ Every pull request runs these checks (check names as emitted):
 | `lint` | `node --check` on every `.mjs` |
 | `test` | `npm test` |
 | `license-check` | `LICENSE` contains the Apache License text, `NOTICE` exists, `package.json` license is exactly `Apache-2.0` |
-| `workflow-policy` | `npm run check:workflows` and the policy tests (below) |
-| `version-immutability` | the `package.json` version is edited only by release automation (the release bot, named by `vars.RELEASE_BOT_LOGIN`, is exempt; unset means no one is exempt) |
+| `workflow-policy` | `npm run check:workflows` (with `RELEASE_BOT_LOGIN` passed from the repository variable) and the policy tests (below) |
+| `version-immutability` | the `package.json` version is edited only by release automation (the release bot, named by `vars.RELEASE_BOT_LOGIN`, is exempt; unset means no one is exempt; the `workflow-policy` job validates that variable, see [`RELEASE_BOT_LOGIN`](#release_bot_login)) |
 | `actionlint` | actionlint over every workflow; always reports, no path filter |
 | `gitleaks secret scan` | baselined full-history gitleaks scan plus the hook tests |
 | `analyze (javascript-typescript)`, `analyze (actions)` | CodeQL |
 
 ### What the workflow policy enforces
 
-`scripts/workflow-policy.mjs` checks every `.yml`/`.yaml` file in `.github/workflows/` (the extension matches in any case, so `CI.YML` counts) and every composite action file: any file named `action.yml` or `action.yaml` (the name matches in any case) found recursively under `actions/` and under `.github/` (so `.github/actions/**` and anything below `.github/workflows/` too). The policy does not case-fold directory names, and an absent `actions/` or `.github/` is fine. A composite action that cannot be parsed makes the policy throw, naming the file. A violation fails `npm run check:workflows` and the `workflow-policy` job.
+`scripts/workflow-policy.mjs` checks every `.yml`/`.yaml` file in `.github/workflows/` (the extension matches in any case, so `CI.YML` counts) and every composite action file: any file named `action.yml` or `action.yaml` (the name matches in any case) found recursively under `actions/` and under `.github/` (the `ACTION_SEARCH_ROOTS` constant; so `.github/actions/**` and anything below a subdirectory of `.github/workflows/` too). A file directly in `.github/workflows/` is a workflow even when it is named `action.yml`, so it gets the workflow rules and is not read as an action. The policy does not case-fold directory names, and an absent `actions/` or `.github/` is fine. A composite action that cannot be parsed makes the policy throw, naming the file. A violation fails `npm run check:workflows` and the `workflow-policy` job.
 
 Workflows and composite actions (step rules):
 
@@ -106,11 +106,28 @@ Workflows only (job rules):
 
 Repository files:
 
-- the workflow files `ci.yml`, `actionlint.yml`, `security.yml`, `codeql.yml` exist,
+- the workflow files `ci.yml`, `actionlint.yml`, `security.yml`, `codeql.yml` exist (the keys of `REQUIRED_WORKFLOW_CHECKS`; a missing one is a `required-workflow` violation),
+- each of those workflows emits the status checks the branch ruleset requires (rule `required-job`, one violation per missing check; `REQUIRED_WORKFLOW_CHECKS` in `scripts/workflow-policy.mjs`): `ci.yml` emits `pr-title`, `lint`, `test`, `license-check`, `workflow-policy` and `version-immutability`; `actionlint.yml` emits `actionlint`; `security.yml` emits `gitleaks secret scan`; `codeql.yml` emits `analyze (javascript-typescript)` and `analyze (actions)`. A job emits its `name:` when it has one, otherwise its job id; a name containing `${{ matrix.<key> }}` is expanded over the literal values of that matrix key (the list and `include`), one check per value; a name that cannot be fully resolved (another expression, several matrix keys, a matrix without readable values, a non-string name) emits nothing. So renaming a job id while keeping `name:` is fine, a different `name:` is a violation, and dropping a language from the CodeQL matrix is a violation naming its `analyze (...)` check. A job in another workflow file never stands in. A missing workflow file yields only the `required-workflow` violation,
 - every file in the `GOVERNANCE_FILES` list (README, LICENSE, NOTICE, SECURITY, CONTRIBUTING, CHANGELOG, `.editorconfig`, `.gitignore`, the gitleaks config and baseline, CODEOWNERS, dependabot config, PR and issue templates, the hooks and the security kit) exists and is non-empty,
 - `dependabot.yml` covers `github-actions` and `npm` for `/` and every update entry sets a `cooldown`,
-- `CODEOWNERS` has a `*` rule with an owner and explicit lines for `.github`, `infra` and `actions`,
+- `CODEOWNERS` has a `*` rule with an owner and explicit lines for `.github`, `infra`, `actions` and the gate itself, `scripts/workflow-policy.mjs` and `scripts/check-workflows.mjs` (the `CODEOWNERS_CRITICAL_PATHS` list; a pattern covers a directory only as `dir`, `dir/` or `dir/**`, and a file by its exact path). CODEOWNERS is last-match-wins, so the explicit lines sit below the `*` rule,
+- `RELEASE_BOT_LOGIN`, when a value is supplied, is a GitHub App bot login (rule `release-bot-login`, see below),
 - gitleaks hygiene: no root `.gitleaksignore`, no inline gitleaks allow marker in any file, `.gitleaks-baseline.json` is exactly `[]` (growing it is an owner-approved change), `.gitleaks.toml` has `[extend]` with `useDefault = true`.
+
+### The CLI and `RELEASE_BOT_LOGIN`
+
+`node scripts/check-workflows.mjs [repo-root]` (`npm run check:workflows`) runs `checkRepository(root, { releaseBotLogin })`. The root defaults to the repository containing the script. The environment variable `RELEASE_BOT_LOGIN` is the one input: it is passed as `releaseBotLogin` and validated (nothing else reads the environment, and the privileged-trigger allowlist cannot be set from the CLI). Exit codes:
+
+- `0`: the policy holds (`workflow policy: OK (<root>)` on stdout),
+- `1`: one or more violations, one `  - <file>: [<rule>] <message>` line each on stderr after a `workflow policy FAILED with N violation(s):` header,
+- an uncaught error (also a non-zero exit, 1 from node, but without the `FAILED` header or violation lines): the policy could not read an input and threw, for example a missing workflows directory, invalid YAML or an unreadable `on`; the error names the file.
+
+<a id="release_bot_login"></a>`RELEASE_BOT_LOGIN` is the repository variable (Settings, Secrets and variables, Actions, Variables) that names the release bot. The `version-immutability` job in `ci.yml` is skipped for pull requests whose author login equals it, because the release pipeline owns the `package.json` version. A human login there would exempt that human from the gate, so the value is validated:
+
+- unset or empty: valid, and the exemption matches nobody (GitHub expands an unset variable to an empty string, so the gate is fail-closed: `version-immutability` runs on every pull request),
+- otherwise it must be a GitHub App bot login, `<slug>[bot]` (for example `my-app[bot]`, `github-actions[bot]`), where the slug is letters, digits and single hyphens and starts and ends with a letter or digit. Anything else (a human login such as `matthew-dresden`, whitespace, `*`, `[bot]` alone, `foo[bot]x`, several lines) is a `release-bot-login` violation with file `RELEASE_BOT_LOGIN`; the value is echoed JSON-quoted.
+
+The `workflow-policy` job in `ci.yml` hands the variable to the `npm run check:workflows` step through that step's own `env:` (`RELEASE_BOT_LOGIN: ${{ vars.RELEASE_BOT_LOGIN }}`, never interpolated into a script), and a test pins that wiring. Callers of `checkRepository` pass `{ releaseBotLogin }` themselves; leaving it `undefined` means there is nothing to validate. `checkReleaseBotLogin(value)` is exported for the same purpose.
 
 Not enforced by the policy (convention, reviewed by hand): `set -euo pipefail` in multi-line scripts, `permissions: {}` as the specific top-level value, least privilege of each job's scopes beyond "no `write-all`", free GitHub features only. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

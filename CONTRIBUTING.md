@@ -23,7 +23,7 @@ This repository holds shared release and merge-gate automation that other reposi
 
 The complete list, with the exact behavior, is in the README section "What the workflow policy enforces". In short.
 
-Workflows **and** composite actions get the step rules. A workflow is any `.yml`/`.yaml` file in `.github/workflows/`; a composite action is any file named `action.yml` or `action.yaml` anywhere under `actions/` or `.github/` (for example `.github/actions/<name>/action.yml`). Both extensions and the action file name match in any case (`CI.YML`, `ACTION.YML`); the policy does not case-fold directory names:
+Workflows **and** composite actions get the step rules. A workflow is any `.yml`/`.yaml` file in `.github/workflows/`; a composite action is any file named `action.yml` or `action.yaml` anywhere under `actions/` or `.github/` (for example `.github/actions/<name>/action.yml`; a file directly in `.github/workflows/` is a workflow even when it is named `action.yml`). Both extensions and the action file name match in any case (`CI.YML`, `ACTION.YML`); the policy does not case-fold directory names:
 
 - every `uses:` pinned to a full 40-hex commit SHA with a trailing `# vX.Y.Z` comment on the same line (resolve a tag with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` and dereference annotated tags),
 - `shell: bash` on every `run:` step,
@@ -42,6 +42,9 @@ Workflows **only** get the job rules:
 
 Repository files:
 
+- the four required workflow files exist and emit the status checks the branch ruleset requires (`pr-title`, `lint`, `test`, `license-check`, `workflow-policy`, `version-immutability`, `actionlint`, `gitleaks secret scan`, `analyze (javascript-typescript)`, `analyze (actions)`; rule `required-job`). A job emits its `name:` or, without one, its job id; a `${{ matrix.<key> }}` name is expanded over the literal matrix values. Renaming or removing such a job, or dropping a CodeQL language, fails the policy; do it only together with a matching change to the branch ruleset (owner approved),
+- `CODEOWNERS` owns `.github`, `infra`, `actions`, `scripts/workflow-policy.mjs` and `scripts/check-workflows.mjs` with explicit lines below the `*` rule (the gate scripts are pinned by exact path),
+- the `RELEASE_BOT_LOGIN` repository variable, which names the release bot exempt from `version-immutability`, is unset or a GitHub App bot login ending in `[bot]` (rule `release-bot-login`). The `workflow-policy` job passes it to `npm run check:workflows` through the step's `env:`, and the CLI reads it from the `RELEASE_BOT_LOGIN` environment variable (exit 0 when the policy holds, 1 on violations). A human login there would exempt that human from the gate, so never set it to one; see the README section "The CLI and `RELEASE_BOT_LOGIN`",
 - gitleaks hygiene: no `.gitleaksignore`, no inline allow marker, `.gitleaks-baseline.json` stays `[]` unless the owner approves a baseline change, `.gitleaks.toml` keeps `useDefault = true`.
 
 ### Convention, reviewed manually (not machine-checked)

@@ -15,17 +15,32 @@
 // Scope: every .yml/.yaml file directly in .github/workflows (extension in any
 // case) and every composite action file (named action.yml or action.yaml, in
 // any case, anywhere under actions/ or .github/, so .github/actions/** and
-// anything below .github/workflows/ too) gets the step rules (pins, shell,
+// anything below a subdirectory of .github/workflows/ too; a file directly in
+// .github/workflows/ is a workflow, whatever its name) gets the step rules (pins, shell,
 // injection, checkout credentials, curl hardening); workflows additionally get
 // the job-level rules (permissions, runners, secrets, privileged triggers,
-// merge keys in `on`).
+// merge keys in `on`). The required workflow files must also emit the status
+// checks the branch ruleset requires (REQUIRED_WORKFLOW_CHECKS), and
+// checkRepository can validate the RELEASE_BOT_LOGIN repository variable
+// (checkReleaseBotLogin).
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 import { parse, parseDocument } from "yaml";
 
-// The workflow files the repository must always ship.
-export const REQUIRED_WORKFLOWS = ["ci.yml", "actionlint.yml", "security.yml", "codeql.yml"];
+// The workflow files the repository must always ship, each with the status-check
+// names the branch ruleset requires it to emit. A job emits its `name:` (else
+// its job id); a name holding `${{ matrix.<key> }}` is expanded over the literal
+// values of that matrix key, one check per value.
+export const REQUIRED_WORKFLOW_CHECKS = {
+  "ci.yml": ["pr-title", "lint", "test", "license-check", "workflow-policy", "version-immutability"],
+  "actionlint.yml": ["actionlint"],
+  "security.yml": ["gitleaks secret scan"],
+  "codeql.yml": ["analyze (javascript-typescript)", "analyze (actions)"],
+};
+
+// The workflow files the repository must always ship (the keys above).
+export const REQUIRED_WORKFLOWS = Object.keys(REQUIRED_WORKFLOW_CHECKS);
 
 // Governance and tooling files that must exist and be non-empty.
 export const GOVERNANCE_FILES = [
@@ -56,7 +71,15 @@ export const GOVERNANCE_FILES = [
 export const REQUIRED_DEPENDABOT_ECOSYSTEMS = ["github-actions", "npm"];
 
 // Paths CODEOWNERS must name explicitly (beyond the `*` default).
-export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions"];
+// The gate itself (the policy and its CLI) is pinned by exact path.
+export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions", "scripts/workflow-policy.mjs", "scripts/check-workflows.mjs"];
+
+// The repository variable naming the release bot, whose pull requests are
+// exempt from the version-immutability job in ci.yml. Unset means nobody is
+// exempt; a set value must be a GitHub App bot login (`<slug>[bot]`: the slug
+// is letters, digits and single hyphens, not starting or ending with a hyphen).
+export const RELEASE_BOT_LOGIN_VARIABLE = "RELEASE_BOT_LOGIN";
+export const RELEASE_BOT_LOGIN_PATTERN = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\[bot\]$/;
 
 // Triggers denied by default. Selection criterion: the event runs in the base
 // repository's default-branch context, with its secrets and a write-capable
@@ -103,6 +126,9 @@ const INLINE_ALLOW_MARKER = ["gitleaks", "allow"].join(":");
 // The directories (relative to the repository root) searched, recursively, for
 // composite action files.
 export const ACTION_SEARCH_ROOTS = ["actions", ".github"];
+// Relative to the repository root. Files directly in it are workflows even when
+// named action.yml; only deeper ones can be composite actions.
+const WORKFLOWS_DIRECTORY = ".github/workflows";
 const WORKFLOW_FILE = /\.ya?ml$/i;
 const ACTION_FILE = /(?:^|\/)action\.ya?ml$/i;
 const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
@@ -149,6 +175,8 @@ const PATH_FILTER_KEYS = ["paths", "paths-ignore"];
 // GitHub-hosted runner labels only (public repository policy).
 const HOSTED_RUNNER = /^(?:(?:ubuntu|windows|macos)-(?:latest|\d+(?:\.\d+)*)(?:-(?:arm(?:64)?|xlarge|large|intel))*|ubuntu-slim)$/i;
 const MATRIX_EXPRESSION = /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/;
+// Every `${{ matrix.<key> }}` inside a longer text (a job name).
+const MATRIX_REFERENCE = /\$\{\{\s*matrix\.([\w-]+)\s*\}\}/g;
 const CURL_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*(?:\S*\/)?curl(?:\s|$)/;
 const GH_PR_CHECKOUT = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*gh\s+pr\s+(?:checkout|co)(?:\s|$)/;
 const GIT_PR_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*git\s+(?:fetch|checkout|switch|pull|merge)\s/;
@@ -511,6 +539,46 @@ function checkActionlintTriggers(file, doc) {
   return violations;
 }
 
+function workflowDocument(file, doc) {
+  if (!isMapping(doc) || !isMapping(doc.jobs)) {
+    throw new Error(`${file}: workflow has no jobs mapping`);
+  }
+  return doc;
+}
+
+// The status-check names a job emits: its `name:` (else its job id), with a
+// `${{ matrix.<key> }}` name expanded over that key's literal values. A name
+// that cannot be fully resolved emits nothing, so it can never satisfy a
+// requirement: a non-string name, an expression other than one matrix key, a
+// matrix key whose values cannot be read, or a non-scalar matrix value.
+function emittedCheckNames(jobId, job) {
+  if (job.name === undefined) return [jobId];
+  if (typeof job.name !== "string") return [];
+  const keys = new Set([...job.name.matchAll(MATRIX_REFERENCE)].map((match) => match[1]));
+  if (keys.size === 0) return job.name.includes("${{") ? [] : [job.name];
+  if (keys.size > 1) return [];
+  const [key] = keys;
+  const values = matrixValues(job, key);
+  if (values === null) return [];
+  return values
+    .filter((value) => ["string", "number", "boolean"].includes(typeof value))
+    .map((value) => job.name.replace(MATRIX_REFERENCE, () => String(value)))
+    .filter((name) => !name.includes("${{"));
+}
+
+// One required-job violation per status check the branch ruleset requires that
+// no job of this workflow emits. `file` names the workflow in the violation;
+// `required` is the list of check names it must emit.
+export function checkRequiredJobs(file, text, required) {
+  const doc = workflowDocument(file, parseYaml(file, text));
+  const emitted = new Set(Object.entries(doc.jobs).flatMap(([jobId, job]) => (isMapping(job) ? emittedCheckNames(jobId, job) : [])));
+  return required
+    .filter((check) => !emitted.has(check))
+    .map((check) =>
+      violation(file, "required-job", `workflow ${path.basename(file)} does not emit the required status check "${check}": the branch ruleset requires it, so a job whose name: (or job id when it has no name:) is "${check}" must exist`),
+    );
+}
+
 function checkSteps(file, document, entries) {
   const stepsOnly = entries.filter((entry) => !entry.isJob);
   return [
@@ -527,10 +595,7 @@ function checkSteps(file, document, entries) {
 // trigger; it defaults to the (empty) PRIVILEGED_TRIGGER_ALLOWLIST.
 export function checkWorkflow(file, text, { privilegedAllowlist = PRIVILEGED_TRIGGER_ALLOWLIST } = {}) {
   const document = parseYamlDocument(file, text);
-  const doc = document.toJS();
-  if (!isMapping(doc) || !isMapping(doc.jobs)) {
-    throw new Error(`${file}: workflow has no jobs mapping`);
-  }
+  const doc = workflowDocument(file, document.toJS());
   const entries = workflowEntries(doc);
   return [
     ...checkSteps(file, document, entries),
@@ -574,6 +639,18 @@ export function checkDependabot(text, file = ".github/dependabot.yml") {
     }
   }
   return violations;
+}
+
+// RELEASE_BOT_LOGIN must be unset or empty (nobody is exempt from the
+// version-immutability job; GitHub expands an unset repository variable to an
+// empty string) or a GitHub App bot login. A human login there would exempt that
+// human from the gate. The offending value is echoed JSON-quoted.
+export function checkReleaseBotLogin(value, file = RELEASE_BOT_LOGIN_VARIABLE) {
+  if (value === undefined || value === null || value === "") return [];
+  if (typeof value === "string" && RELEASE_BOT_LOGIN_PATTERN.test(value)) return [];
+  return [
+    violation(file, "release-bot-login", `${RELEASE_BOT_LOGIN_VARIABLE} must hold the release bot's GitHub App login ending in "[bot]" (for example "my-app[bot]") or be unset; found ${JSON.stringify(value)}`),
+  ];
 }
 
 function normalizeOwnedPath(pattern) {
@@ -660,11 +737,13 @@ export function listWorkflowFiles(root) {
 
 // Relative paths (forward slashes, sorted, unique) of every composite action
 // file, named action.yml or action.yaml in any case, found recursively under
-// each of ACTION_SEARCH_ROOTS (<root>/actions and <root>/.github). An absent
-// search root contributes nothing: the repository ships no actions there.
+// each of ACTION_SEARCH_ROOTS (<root>/actions and <root>/.github). A file
+// directly in .github/workflows is a workflow, not an action, so it is omitted
+// (one nested deeper still counts). An absent search root contributes nothing:
+// the repository ships no actions there.
 export function listActionFiles(root) {
   const found = ACTION_SEARCH_ROOTS.filter((dir) => existsSync(path.join(root, dir))).flatMap((dir) =>
-    walkFiles(root, dir).filter((rel) => ACTION_FILE.test(rel)),
+    walkFiles(root, dir).filter((rel) => ACTION_FILE.test(rel) && path.posix.dirname(rel) !== WORKFLOWS_DIRECTORY),
   );
   return [...new Set(found)].sort();
 }
@@ -683,8 +762,10 @@ function checkInlineAllowMarkers(root) {
     .map((rel) => violation(rel, "gitleaks-inline-allow", `${rel} contains an inline gitleaks allow marker; remove the secret instead of suppressing the finding`));
 }
 
-// Every check over the repository checked out at <root>.
-export function checkRepository(root) {
+// Every check over the repository checked out at <root>. `releaseBotLogin` is
+// the value of the RELEASE_BOT_LOGIN repository variable to validate; undefined
+// means there is nothing to validate.
+export function checkRepository(root, { releaseBotLogin } = {}) {
   const violations = [];
   const workflows = listWorkflowFiles(root);
 
@@ -694,7 +775,11 @@ export function checkRepository(root) {
     }
   }
   for (const name of workflows) {
-    violations.push(...checkWorkflow(name, readFileSync(path.join(root, ".github", "workflows", name), "utf8")));
+    const text = readFileSync(path.join(root, ".github", "workflows", name), "utf8");
+    violations.push(...checkWorkflow(name, text));
+    if (Object.hasOwn(REQUIRED_WORKFLOW_CHECKS, name)) {
+      violations.push(...checkRequiredJobs(`.github/workflows/${name}`, text, REQUIRED_WORKFLOW_CHECKS[name]));
+    }
   }
   for (const rel of listActionFiles(root)) {
     violations.push(...checkAction(rel, readFileSync(path.join(root, rel), "utf8")));
@@ -726,5 +811,6 @@ export function checkRepository(root) {
     violations.push(violation(GITLEAKS_IGNORE_FILE, "gitleaks-ignore-file", `${GITLEAKS_IGNORE_FILE} must not exist; fix the finding instead of ignoring it`));
   }
   violations.push(...checkInlineAllowMarkers(root));
+  violations.push(...checkReleaseBotLogin(releaseBotLogin));
   return violations;
 }

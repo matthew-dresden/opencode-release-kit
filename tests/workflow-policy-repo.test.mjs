@@ -6,6 +6,8 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
+import { parseDocument } from "yaml";
+
 import {
   ACTION_SEARCH_ROOTS,
   CODEOWNERS_CRITICAL_PATHS,
@@ -14,10 +16,12 @@ import {
   PRIVILEGED_TRIGGER_ALLOWLIST,
   REQUIRED_DEPENDABOT_ECOSYSTEMS,
   REQUIRED_WORKFLOWS,
+  REQUIRED_WORKFLOW_CHECKS,
   checkCodeowners,
   checkDependabot,
   checkGitleaksBaseline,
   checkGitleaksConfig,
+  checkReleaseBotLogin,
   checkRepository,
   checkWorkflow,
   listActionFiles,
@@ -25,10 +29,12 @@ import {
 } from "../scripts/workflow-policy.mjs";
 import {
   EXPECTED_ACTION_SEARCH_ROOTS,
+  EXPECTED_CODEOWNERS_CRITICAL_PATHS,
   EXPECTED_GOVERNANCE_FILES,
   EXPECTED_PRIVILEGED_TRIGGERS,
   EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST,
   EXPECTED_REQUIRED_WORKFLOWS,
+  EXPECTED_REQUIRED_WORKFLOW_CHECKS,
   INLINE_ALLOW_MARKER,
   REPO_ROOT,
   SHA,
@@ -52,6 +58,14 @@ describe("the policy's own lists, against independently hard-coded expectations"
     assert.deepEqual([...REQUIRED_WORKFLOWS].sort(), EXPECTED_REQUIRED_WORKFLOWS);
   });
 
+  it("REQUIRED_WORKFLOW_CHECKS", () => {
+    assert.deepEqual(REQUIRED_WORKFLOW_CHECKS, EXPECTED_REQUIRED_WORKFLOW_CHECKS);
+  });
+
+  it("REQUIRED_WORKFLOWS is derived from the keys of REQUIRED_WORKFLOW_CHECKS, in the same order", () => {
+    assert.deepEqual([...REQUIRED_WORKFLOWS], Object.keys(REQUIRED_WORKFLOW_CHECKS));
+  });
+
   it("GOVERNANCE_FILES", () => {
     assert.deepEqual([...GOVERNANCE_FILES].sort(), EXPECTED_GOVERNANCE_FILES);
   });
@@ -61,7 +75,7 @@ describe("the policy's own lists, against independently hard-coded expectations"
   });
 
   it("CODEOWNERS_CRITICAL_PATHS", () => {
-    assert.deepEqual([...CODEOWNERS_CRITICAL_PATHS].sort(), [".github", "actions", "infra"]);
+    assert.deepEqual([...CODEOWNERS_CRITICAL_PATHS].sort(), EXPECTED_CODEOWNERS_CRITICAL_PATHS);
   });
 
   it("ACTION_SEARCH_ROOTS", () => {
@@ -215,7 +229,7 @@ describe("checkRepository: wiring of dependabot, CODEOWNERS and the gitleaks che
 
   it("runs the CODEOWNERS checks over .github/CODEOWNERS", () => {
     const dir = scratchRepo();
-    writeRepoFile(dir, ".github/CODEOWNERS", "/.github/** @a\n/infra/** @a\n/actions/** @a\n");
+    writeRepoFile(dir, ".github/CODEOWNERS", "/.github/** @a\n/infra/** @a\n/actions/** @a\n/scripts/workflow-policy.mjs @a\n/scripts/check-workflows.mjs @a\n");
     const violations = checkRepository(dir);
     assert.deepEqual(rules(violations), ["codeowners-default"]);
     assert.equal(violations[0].file, ".github/CODEOWNERS");
@@ -504,17 +518,18 @@ describe("checkDependabot", () => {
 
 describe("checkCodeowners", () => {
   const owners = (...lines) => `${lines.join("\n")}\n`;
-  const critical = [".github/** @a", "infra/** @a", "actions/** @a"];
+  const critical = [".github/** @a", "infra/** @a", "actions/** @a", "scripts/workflow-policy.mjs @a", "scripts/check-workflows.mjs @a"];
 
   it("accepts the real CODEOWNERS", () => {
     assert.deepEqual(checkCodeowners(real(".github/CODEOWNERS")), []);
   });
 
   it("accepts anchored directory forms", () => {
-    assert.deepEqual(checkCodeowners(owners("* @a", "/.github/ @a", "/infra/ @a", "/actions/ @a")), []);
-    assert.deepEqual(checkCodeowners(owners("* @a", "/.github/** @a", "/infra/** @a", "/actions/** @a")), []);
-    assert.deepEqual(checkCodeowners(owners("* @a", ".github/** @a", "infra/** @a", "actions/** @a")), []);
-    assert.deepEqual(checkCodeowners(owners("* @a", ".github @a", "infra @a", "actions @a")), []);
+    const gate = ["/scripts/workflow-policy.mjs @a", "/scripts/check-workflows.mjs @a"];
+    assert.deepEqual(checkCodeowners(owners("* @a", "/.github/ @a", "/infra/ @a", "/actions/ @a", ...gate)), []);
+    assert.deepEqual(checkCodeowners(owners("* @a", "/.github/** @a", "/infra/** @a", "/actions/** @a", ...gate)), []);
+    assert.deepEqual(checkCodeowners(owners("* @a", ".github/** @a", "infra/** @a", "actions/** @a", ...gate)), []);
+    assert.deepEqual(checkCodeowners(owners("* @a", ".github @a", "infra @a", "actions @a", ...gate)), []);
   });
 
   it("accepts team and email owners and several owners", () => {
@@ -575,14 +590,24 @@ describe("checkCodeowners", () => {
     assert.deepEqual(rules(checkCodeowners(owners("*.js @a", ...critical))), ["codeowners-default"]);
   });
 
-  for (const missing of [".github", "infra", "actions"]) {
+  for (const missing of EXPECTED_CODEOWNERS_CRITICAL_PATHS) {
     it(`reports a missing explicit ${missing} line`, () => {
       const lines = critical.filter((line) => !line.startsWith(missing));
+      assert.equal(lines.length, critical.length - 1, "exactly one fixture line is removed");
       const violations = checkCodeowners(owners("* @a", ...lines));
       assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
       assert.ok(violations[0].message.includes(`"${missing}"`), violations[0].message);
     });
   }
+
+  it("the real CODEOWNERS pins the gate scripts with explicit lines after the * rule, owned by the maintainer", () => {
+    const lines = real(".github/CODEOWNERS").split("\n");
+    const star = lines.indexOf("* @matthew-dresden");
+    assert.notEqual(star, -1, "the * rule is present");
+    for (const gate of ["/scripts/workflow-policy.mjs @matthew-dresden", "/scripts/check-workflows.mjs @matthew-dresden"]) {
+      assert.ok(lines.indexOf(gate) > star, `${gate} must come after the * rule (CODEOWNERS is last-match-wins)`);
+    }
+  });
 
   const notCovering = [
     ["a critical path with no owner", "/.github/**", ".github"],
@@ -593,6 +618,9 @@ describe("checkCodeowners", () => {
     ["a name split by a slash that joins to infra", "in/fra @a", "infra"],
     ["a name split by a slash that joins to .github", ".gi/thub @a", ".github"],
     ["a name split by a slash that joins to actions", "act/ions @a", "actions"],
+    ["the gate script under a different directory", "docs/scripts/workflow-policy.mjs @a", "scripts/workflow-policy.mjs"],
+    ["a glob over the scripts directory instead of the gate file", "/scripts/*.mjs @a", "scripts/check-workflows.mjs"],
+    ["a gate file name with a suffix", "/scripts/workflow-policy.mjs.bak @a", "scripts/workflow-policy.mjs"],
   ];
   for (const [name, line, path_] of notCovering) {
     it(`does not accept ${name}`, () => {
@@ -604,7 +632,7 @@ describe("checkCodeowners", () => {
   }
 
   it("reports every missing critical path", () => {
-    assert.deepEqual(rules(checkCodeowners(owners("* @a"))), ["codeowners-critical-path", "codeowners-critical-path", "codeowners-critical-path"]);
+    assert.deepEqual(rules(checkCodeowners(owners("* @a"))), EXPECTED_CODEOWNERS_CRITICAL_PATHS.map(() => "codeowners-critical-path"));
   });
 
   const failClosed = [
@@ -689,4 +717,265 @@ describe("checkGitleaksConfig", () => {
       assert.ok(violations[0].message.includes("useDefault = true"));
     });
   }
+});
+
+describe("checkRepository: the required jobs inside each required workflow", () => {
+  const REQUIRED_NAMES = Object.entries(EXPECTED_REQUIRED_WORKFLOW_CHECKS).flatMap(([file, checks]) => checks.map((check) => [file, check]));
+  const MATRIX_WORKFLOW = "codeql.yml";
+  const MATRIX_JOB = "analyze";
+  const MATRIX_CHECKS = EXPECTED_REQUIRED_WORKFLOW_CHECKS[MATRIX_WORKFLOW];
+  const LANGUAGE_PATH = ["jobs", MATRIX_JOB, "strategy", "matrix", "language"];
+  const located = (violations) => violations.map((v) => `${v.file}:${v.rule}`);
+
+  // Edits a scratch copy's workflow through the YAML document (comments and
+  // formatting survive), then returns the violations of the whole repository.
+  function mutated(file, edit) {
+    const dir = scratchRepo();
+    const target = path.join(dir, ".github", "workflows", file);
+    const document = parseDocument(readFileSync(target, "utf8"));
+    edit(document);
+    writeFileSync(target, String(document));
+    return checkRepository(dir);
+  }
+
+  // The id of the job that emits a non-matrix check name (its `name:`, else its id).
+  const jobIdFor = (document, check) => {
+    const id = document.get("jobs").items.map((pair) => pair.key.value).find((jobId) => (document.getIn(["jobs", jobId, "name"]) ?? jobId) === check);
+    assert.ok(id, `a job emitting ${check} exists in the real workflow`);
+    return id;
+  };
+
+  const assertMissing = (violations, file, check) => {
+    assert.deepEqual(located(violations), [`.github/workflows/${file}:required-job`]);
+    const { message } = violations[0];
+    assert.ok(message.includes(file) && message.includes(`"${check}"`) && message.includes("branch ruleset requires"), message);
+  };
+
+  it("passes on the real repository and on a pristine scratch copy", () => {
+    assert.deepEqual(checkRepository(REPO_ROOT), []);
+    assert.deepEqual(checkRepository(scratchRepo()), []);
+  });
+
+  for (const [file, check] of REQUIRED_NAMES.filter(([file]) => file !== MATRIX_WORKFLOW)) {
+    it(`reports exactly one required-job violation when the job emitting "${check}" is removed from ${file}`, () => {
+      const violations = mutated(file, (document) => document.deleteIn(["jobs", jobIdFor(document, check)]));
+      assertMissing(violations, file, check);
+    });
+
+    it(`reports exactly one required-job violation when the job emitting "${check}" gets a different name:`, () => {
+      const violations = mutated(file, (document) => document.setIn(["jobs", jobIdFor(document, check), "name"], `${check} renamed`));
+      assertMissing(violations, file, check);
+    });
+
+    it(`still accepts "${check}" when the job id is renamed but name: keeps the check name`, () => {
+      const violations = mutated(file, (document) => {
+        const id = jobIdFor(document, check);
+        document.setIn(["jobs", id, "name"], check);
+        document.get("jobs").items.find((pair) => pair.key.value === id).key.value = "renamed-job-id";
+      });
+      assert.deepEqual(violations, []);
+    });
+
+    it(`does not let another workflow's job named "${check}" stand in for ${file}`, () => {
+      const dir = scratchRepo();
+      const target = path.join(dir, ".github", "workflows", file);
+      const document = parseDocument(readFileSync(target, "utf8"));
+      document.deleteIn(["jobs", jobIdFor(document, check)]);
+      writeFileSync(target, String(document));
+      writeRepoFile(dir, ".github/workflows/extra.yml", workflow().replace("  build:", `  "${check}":`));
+      assertMissing(checkRepository(dir), file, check);
+    });
+  }
+
+  for (const check of MATRIX_CHECKS) {
+    const language = /\((.*)\)/.exec(check)[1];
+    it(`expands the codeql matrix: dropping ${language} from it reports exactly "${check}"`, () => {
+      const violations = mutated(MATRIX_WORKFLOW, (document) => {
+        const index = document.getIn(LANGUAGE_PATH).items.findIndex((item) => item.value === language);
+        assert.notEqual(index, -1, `${language} is in the real matrix`);
+        document.deleteIn([...LANGUAGE_PATH, index]);
+      });
+      assertMissing(violations, MATRIX_WORKFLOW, check);
+    });
+
+    it(`reports "${check}" when the matrix job gets a literal name that is not the check name`, () => {
+      const violations = mutated(MATRIX_WORKFLOW, (document) => document.setIn(["jobs", MATRIX_JOB, "name"], "analyze"));
+      assert.deepEqual(located(violations), MATRIX_CHECKS.map(() => `.github/workflows/${MATRIX_WORKFLOW}:required-job`));
+      assert.ok(violations.some((v) => v.message.includes(`"${check}"`)), JSON.stringify(violations));
+    });
+  }
+
+  it("accepts a matrix language supplied through include as well as through the list", () => {
+    const violations = mutated(MATRIX_WORKFLOW, (document) => {
+      document.deleteIn([...LANGUAGE_PATH, 1]);
+      document.setIn(["jobs", MATRIX_JOB, "strategy", "matrix", "include"], [{ language: EXPECTED_REQUIRED_WORKFLOW_CHECKS[MATRIX_WORKFLOW][1].replace(/^analyze \((.*)\)$/, "$1") }]);
+    });
+    assert.deepEqual(violations, []);
+  });
+
+  it("does not satisfy any matrix check from a name whose matrix key cannot be resolved", () => {
+    const violations = mutated(MATRIX_WORKFLOW, (document) => document.deleteIn(["jobs", MATRIX_JOB, "strategy"]));
+    assert.deepEqual(located(violations), MATRIX_CHECKS.map(() => `.github/workflows/${MATRIX_WORKFLOW}:required-job`));
+    for (const check of MATRIX_CHECKS) assert.ok(violations.some((v) => v.message.includes(`"${check}"`)), JSON.stringify(violations));
+  });
+
+  it("does not satisfy a check from a name holding a non-matrix expression", () => {
+    const violations = mutated("ci.yml", (document) => document.setIn(["jobs", "lint", "name"], "${{ github.workflow }}"));
+    assertMissing(violations, "ci.yml", "lint");
+  });
+
+  it("does not satisfy a check from a job whose name: is not a string", () => {
+    const violations = mutated("ci.yml", (document) => document.setIn(["jobs", "lint", "name"], 12));
+    assertMissing(violations, "ci.yml", "lint");
+  });
+
+  it("reports one violation per missing check, in the order of the requirement list", () => {
+    const violations = mutated("ci.yml", (document) => {
+      document.deleteIn(["jobs", "test"]);
+      document.deleteIn(["jobs", "pr-title"]);
+    });
+    assert.deepEqual(located(violations), ["ci.yml", "ci.yml"].map((f) => `.github/workflows/${f}:required-job`));
+    assert.ok(violations[0].message.includes('"pr-title"') && violations[1].message.includes('"test"'), JSON.stringify(violations));
+  });
+
+  for (const file of EXPECTED_REQUIRED_WORKFLOWS) {
+    it(`a missing ${file} yields only required-workflow, no second required-job violation`, () => {
+      const dir = scratchRepo();
+      rmSync(path.join(dir, ".github", "workflows", file));
+      assert.deepEqual(located(checkRepository(dir)), [`.github/workflows/${file}:required-workflow`]);
+    });
+  }
+});
+
+describe("checkReleaseBotLogin", () => {
+  it("accepts an unset variable, in every form GitHub or Node hands it over (fail-closed: nobody is exempt)", () => {
+    for (const value of [undefined, null, ""]) assert.deepEqual(checkReleaseBotLogin(value), [], String(value));
+  });
+
+  for (const value of ["github-actions[bot]", "my-app[bot]", "a[bot]", "app-1[bot]", "A1-b2-C3[bot]", "1[bot]"]) {
+    it(`accepts the bot login ${JSON.stringify(value)}`, () => {
+      assert.deepEqual(checkReleaseBotLogin(value), []);
+    });
+  }
+
+  for (const value of [
+    "matthew-dresden",
+    "my-app",
+    "[bot]",
+    "my-app[bot] ",
+    " my-app[bot]",
+    "my-app[bot]\n",
+    "-x[bot]",
+    "x-[bot]",
+    "a--b[bot]",
+    "x[bot]y",
+    "x[bot]\ny",
+    "x\n[bot]",
+    "*",
+    "my app[bot]",
+    "my_app[bot]",
+    "my-app[BOT]",
+    "my-app[bot][bot]",
+    "x@y[bot]",
+    " ",
+    42,
+  ]) {
+    it(`rejects ${JSON.stringify(value)}`, () => {
+      const violations = checkReleaseBotLogin(value);
+      assert.equal(violations.length, 1);
+      const [hit] = violations;
+      assert.equal(hit.rule, "release-bot-login");
+      assert.equal(hit.file, "RELEASE_BOT_LOGIN");
+      assert.ok(hit.message.includes("RELEASE_BOT_LOGIN"), hit.message);
+      assert.ok(hit.message.includes("GitHub App login ending in") && hit.message.includes("[bot]"), hit.message);
+      assert.ok(hit.message.includes(JSON.stringify(value)), `the value is echoed JSON-quoted: ${hit.message}`);
+      assert.ok(!hit.message.includes("\n"), "a multi-line value never breaks the one-line report");
+    });
+  }
+
+  describe("through checkRepository", () => {
+    it("validates nothing when no login is given, and accepts an unset-equivalent and a bot login", () => {
+      const dir = scratchRepo();
+      assert.deepEqual(checkRepository(dir), []);
+      assert.deepEqual(checkRepository(dir, {}), []);
+      assert.deepEqual(checkRepository(dir, { releaseBotLogin: undefined }), []);
+      assert.deepEqual(checkRepository(dir, { releaseBotLogin: "" }), []);
+      assert.deepEqual(checkRepository(dir, { releaseBotLogin: "my-app[bot]" }), []);
+      assert.deepEqual(checkRepository(REPO_ROOT, { releaseBotLogin: "my-app[bot]" }), []);
+    });
+
+    it("reports exactly one release-bot-login violation for a human login", () => {
+      const violations = checkRepository(scratchRepo(), { releaseBotLogin: "matthew-dresden" });
+      assert.deepEqual(rules(violations), ["release-bot-login"]);
+      assert.equal(violations[0].file, "RELEASE_BOT_LOGIN");
+    });
+  });
+});
+
+describe("the CI wiring of RELEASE_BOT_LOGIN", () => {
+  const ci = parseDocument(real(".github/workflows/ci.yml")).toJS();
+  const policyJob = ci.jobs["workflow-policy"];
+  const gateStep = policyJob.steps.find((step) => step.run === "npm run check:workflows");
+
+  it("the workflow-policy job runs npm run check:workflows", () => {
+    assert.ok(gateStep, "a step runs npm run check:workflows");
+  });
+
+  it("passes the repo variable to that step through its own env, never interpolated into the script", () => {
+    assert.equal(gateStep.env?.RELEASE_BOT_LOGIN, "${{ vars.RELEASE_BOT_LOGIN }}");
+    assert.ok(!gateStep.run.includes("${{"), gateStep.run);
+  });
+
+  it("the version-immutability exemption reads the same variable", () => {
+    assert.match(ci.jobs["version-immutability"].if, /vars\.RELEASE_BOT_LOGIN/);
+  });
+});
+
+describe("a workflow file named action.yml directly in .github/workflows is a workflow, not an action", () => {
+  const WORKFLOWS = ".github/workflows";
+
+  for (const name of ["action.yml", "action.yaml", "ACTION.YML", "Action.Yaml"]) {
+    it(`checkRepository treats ${WORKFLOWS}/${name} as a workflow and does not throw`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, `${WORKFLOWS}/${name}`, workflow());
+      let violations;
+      assert.doesNotThrow(() => {
+        violations = checkRepository(dir);
+      });
+      assert.deepEqual(violations, []);
+      assert.ok(listWorkflowFiles(dir).includes(name));
+    });
+  }
+
+  it("reports a bad step in it once, as a workflow violation under its bare name", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, `${WORKFLOWS}/action.yml`, workflow({ runStep: "- name: bad\n        run: echo hi" }));
+    let violations;
+    assert.doesNotThrow(() => {
+      violations = checkRepository(dir);
+    });
+    assert.deepEqual(violations.map((v) => `${v.file}:${v.rule}`), ["action.yml:missing-shell"]);
+  });
+
+  it("listActionFiles omits direct children of .github/workflows but keeps deeper ones and the other action locations", () => {
+    const dir = makeTempDir("actions-workflows-child");
+    for (const rel of [
+      `${WORKFLOWS}/action.yml`,
+      `${WORKFLOWS}/ACTION.YAML`,
+      `${WORKFLOWS}/sub/action.yml`,
+      `${WORKFLOWS}/sub/deeper/ACTION.YAML`,
+      ".github/actions/x/action.yml",
+      ".github/action.yml",
+      "actions/action.yml",
+    ]) {
+      writeRepoFile(dir, rel, "x");
+    }
+    assert.deepEqual(listActionFiles(dir), [
+      ".github/action.yml",
+      ".github/actions/x/action.yml",
+      ".github/workflows/sub/action.yml",
+      ".github/workflows/sub/deeper/ACTION.YAML",
+      "actions/action.yml",
+    ]);
+  });
 });
