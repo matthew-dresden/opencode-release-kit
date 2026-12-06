@@ -13,6 +13,8 @@ import {
   ACTION_SEARCH_ROOTS,
   CODEOWNERS_CRITICAL_FILES,
   CODEOWNERS_CRITICAL_PATHS,
+  CODEOWNERS_CRITICAL_PROBE,
+  CODEOWNERS_SIMULATED_PATHS,
   GOVERNANCE_FILES,
   PRIVILEGED_TRIGGERS,
   PRIVILEGED_TRIGGER_ALLOWLIST,
@@ -35,6 +37,8 @@ import {
   EXPECTED_ACTION_SEARCH_ROOTS,
   EXPECTED_CODEOWNERS_CRITICAL_FILES,
   EXPECTED_CODEOWNERS_CRITICAL_PATHS,
+  EXPECTED_CODEOWNERS_PROBE,
+  EXPECTED_CODEOWNERS_SIMULATED_PATHS,
   EXPECTED_GOVERNANCE_FILES,
   EXPECTED_PRIVILEGED_TRIGGERS,
   EXPECTED_PRIVILEGED_TRIGGER_ALLOWLIST,
@@ -88,6 +92,20 @@ describe("the policy's own lists, against independently hard-coded expectations"
 
   it("CODEOWNERS_CRITICAL_FILES", () => {
     assert.deepEqual([...CODEOWNERS_CRITICAL_FILES].sort(), EXPECTED_CODEOWNERS_CRITICAL_FILES);
+  });
+
+  it("CODEOWNERS_CRITICAL_PROBE", () => {
+    assert.equal(CODEOWNERS_CRITICAL_PROBE, EXPECTED_CODEOWNERS_PROBE);
+  });
+
+  it("CODEOWNERS_SIMULATED_PATHS", () => {
+    assert.deepEqual([...CODEOWNERS_SIMULATED_PATHS].sort(), EXPECTED_CODEOWNERS_SIMULATED_PATHS);
+  });
+
+  it("every critical directory and gate file has a simulated path at or below it", () => {
+    for (const critical of [...EXPECTED_CODEOWNERS_CRITICAL_PATHS, ...EXPECTED_CODEOWNERS_CRITICAL_FILES]) {
+      assert.ok(EXPECTED_CODEOWNERS_SIMULATED_PATHS.some((p) => p === critical || p.startsWith(`${critical}/`)), critical);
+    }
   });
 
   it("ACTION_SEARCH_ROOTS", () => {
@@ -729,8 +747,20 @@ describe("checkCodeowners", () => {
   const owners = (...lines) => `${lines.join("\n")}\n`;
   const critical = [".github/** @a", "infra/** @a", "actions/** @a", "scripts/workflow-policy.mjs @a", "scripts/check-workflows.mjs @a"];
   const everyCritical = [...EXPECTED_CODEOWNERS_CRITICAL_PATHS, ...EXPECTED_CODEOWNERS_CRITICAL_FILES];
+  // The default rule, then the pins; `extra` lines come after them.
+  const pinnedWith = (...extra) => owners("* @a", ...critical, ...extra);
+  // The line number of the first line after the default rule and the pins.
+  const FIRST_LINE_AFTER_PINS = critical.length + 2;
 
-  it("accepts the real CODEOWNERS", () => {
+  const SIMULATED = EXPECTED_CODEOWNERS_SIMULATED_PATHS;
+  const WORKFLOW_PATHS = SIMULATED.filter((p) => p.startsWith(".github/workflows/"));
+  const GITHUB_PATHS = SIMULATED.filter((p) => p.startsWith(".github/"));
+  const GATE_PATHS = EXPECTED_CODEOWNERS_CRITICAL_FILES;
+  const TOP_LEVEL_PATHS = ["package-lock.json", "package.json"];
+  // The simulated paths a violation names (each quoted in its message), sorted.
+  const namedPaths = (violation) => SIMULATED.filter((p) => violation.message.includes(`"${p}"`)).sort();
+
+  it("accepts the real CODEOWNERS unchanged (the simulation evaluates every simulated path as owned)", () => {
     assert.deepEqual(checkCodeowners(real(".github/CODEOWNERS")), []);
   });
 
@@ -826,7 +856,6 @@ describe("checkCodeowners", () => {
   });
 
   const notCovering = [
-    ["a critical path with no owner", "/.github/**", ".github"],
     ["the single-level glob /.github/* (it does not cover nested files)", "/.github/* @a", ".github"],
     ["a longer directory name sharing the prefix", ".github-extra/** @a", ".github"],
     ["a commented-out critical line", "# .github/** @a", ".github"],
@@ -849,6 +878,13 @@ describe("checkCodeowners", () => {
 
   const withoutLine = (target) => critical.filter((line) => !line.startsWith(target));
 
+  it("does not accept an ownerless critical line: the explicit line is still missing, and the paths it strips are reported", () => {
+    const violations = checkCodeowners(owners("* @a", ...withoutLine(".github"), "/.github/**"));
+    assert.deepEqual(rules(violations), ["codeowners-critical-path", "codeowners-critical-path"]);
+    assert.ok(violations[0].message.includes('"' + ".github" + '"') && violations[0].message.includes("with an explicit line"), violations[0].message);
+    assert.deepEqual(namedPaths(violations[1]), GITHUB_PATHS);
+  });
+
   for (const file of EXPECTED_CODEOWNERS_CRITICAL_FILES) {
     for (const form of [`/${file}/`, `/${file}/**`, `${file}/`, `${file}/**`]) {
       it(`does not accept the directory form ${form} for the file ${file}`, () => {
@@ -865,54 +901,152 @@ describe("checkCodeowners", () => {
     });
   }
 
-  describe("last match wins: a later line must not strip the owner of a critical path", () => {
-    const overridden = (violations, target) => violations.filter((v) => v.message.includes("overrides ownership of") && v.message.includes(`"${target}"`));
-
-    for (const line of ["/scripts/", "/scripts", "scripts/**", "/scripts/**", "/scripts/ nobody", "*"]) {
-      it(`reports the gate files when the ownerless line ${JSON.stringify(line)} comes after them`, () => {
-        const violations = checkCodeowners(owners("* @a", ...critical, line));
-        for (const file of EXPECTED_CODEOWNERS_CRITICAL_FILES) assert.equal(overridden(violations, file).length, 1, JSON.stringify(violations));
-        assert.ok(rules(violations).every((rule) => rule === "codeowners-critical-path"), JSON.stringify(violations));
-        assert.ok(violations.every((v) => v.file === ".github/CODEOWNERS"));
+  describe("last match wins: an ownerless line after the pins strips the simulated paths it matches", () => {
+    // [ownerless line, the simulated paths it matches]. Each is ONE violation (one per line), naming those paths.
+    const stripping = [
+      ["workflow-policy.mjs", ["scripts/workflow-policy.mjs"]],
+      ["check-workflows.mjs", ["scripts/check-workflows.mjs"]],
+      ["workflows", WORKFLOW_PATHS],
+      ["workflows/", WORKFLOW_PATHS],
+      ["ci.yml", [".github/workflows/ci.yml"]],
+      ["package.json", ["package.json"]],
+      ["/package-lock.json nobody", ["package-lock.json"]],
+      ["*.json", TOP_LEVEL_PATHS],
+      ["*.mjs", GATE_PATHS],
+      ["*", SIMULATED],
+      ["**", SIMULATED],
+      ["/**", SIMULATED],
+      ["** nobody", SIMULATED],
+      ["/*", TOP_LEVEL_PATHS],
+      ["/* # trailing comment", TOP_LEVEL_PATHS],
+      ["/scripts/", GATE_PATHS],
+      ["/scripts", GATE_PATHS],
+      ["scripts/**", GATE_PATHS],
+      ["/scripts/**", GATE_PATHS],
+      ["/scripts/ nobody", GATE_PATHS],
+      ["/scripts/*", GATE_PATHS],
+      ["/scripts/work?low-policy.mjs", ["scripts/workflow-policy.mjs"]],
+      ["/scripts/**/check-workflows.mjs", ["scripts/check-workflows.mjs"]],
+      ["**/workflow-policy.mjs", ["scripts/workflow-policy.mjs"]],
+      ["/.github/", GITHUB_PATHS],
+      ["/.github", GITHUB_PATHS],
+      [".github/**", GITHUB_PATHS],
+      ["/.github/** nobody", GITHUB_PATHS],
+      ["/.github/*", [".github/CODEOWNERS", ".github/probe"]],
+      ["/.github/workflows/", WORKFLOW_PATHS],
+      ["/.github/workflows", WORKFLOW_PATHS],
+      ["/.github/workflows/**", WORKFLOW_PATHS],
+      ["/.github/workflows/*.yml", WORKFLOW_PATHS],
+      ["/.github/workflows/ci.yml", [".github/workflows/ci.yml"]],
+      [".github/CODEOWNERS", [".github/CODEOWNERS"]],
+      ["/.github/CODEOWNERS nobody", [".github/CODEOWNERS"]],
+      ["/.github/probe", [".github/probe"]],
+      ["/actions/probe/action.yml", ["actions/probe/action.yml"]],
+      ["/actions/probe/", ["actions/probe/action.yml"]],
+      ["/actions/", ["actions/probe/action.yml"]],
+      ["/infra/probe", ["infra/probe"]],
+      ["/infra/", ["infra/probe"]],
+    ];
+    for (const [line, expected] of stripping) {
+      it(`reports the ownerless line ${JSON.stringify(line)} once, naming ${expected.length} path(s)`, () => {
+        const violations = checkCodeowners(pinnedWith(line));
+        assert.equal(violations.length, 1, JSON.stringify(violations));
+        const [violation] = violations;
+        assert.equal(violation.rule, "codeowners-critical-path");
+        assert.equal(violation.file, ".github/CODEOWNERS");
+        assert.deepEqual(namedPaths(violation), [...expected].sort(), violation.message);
+        const pattern = line.split(/\s+/)[0];
+        assert.ok(violation.message.includes(`line ${FIRST_LINE_AFTER_PINS} "${pattern}"`), violation.message);
+        assert.ok(violation.message.includes("overrides ownership of") && violation.message.includes("last-match-wins"), violation.message);
       });
     }
 
-    for (const line of ["/.github/", "/.github", ".github/**", "/.github/** nobody"]) {
-      it(`reports .github (only) when the ownerless line ${JSON.stringify(line)} comes after it`, () => {
-        const violations = checkCodeowners(owners("* @a", ...critical, line));
-        assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
-        assert.equal(overridden(violations, ".github").length, 1, JSON.stringify(violations));
-      });
-    }
-
-    it("reports the exact gate file path when an ownerless exact line comes after its owned line", () => {
-      const violations = checkCodeowners(owners("* @a", ...critical, "/scripts/workflow-policy.mjs"));
-      assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
-      assert.equal(overridden(violations, "scripts/workflow-policy.mjs").length, 1, JSON.stringify(violations));
+    it("a catch-all strips top-level files and nested ones alike, but /* strips only top-level entries (package.json yes, scripts/workflow-policy.mjs no)", () => {
+      const [star] = checkCodeowners(pinnedWith("/*"));
+      assert.ok(star.message.includes('"package.json"') && !star.message.includes('"scripts/workflow-policy.mjs"'), star.message);
+      const [all] = checkCodeowners(pinnedWith("/**"));
+      assert.ok(all.message.includes('"package.json"') && all.message.includes('"scripts/workflow-policy.mjs"'), all.message);
     });
 
-    it("reports every critical path when an ownerless * line comes after the others (the owned * above it still counts as the default)", () => {
-      const violations = checkCodeowners(owners("* @a", ...critical, "*"));
-      assert.deepEqual(rules(violations), everyCritical.map(() => "codeowners-critical-path"));
-      for (const target of everyCritical) assert.equal(overridden(violations, target).length, 1, target);
+    it("keeps one violation per ownerless line, in line order, when several lines strip", () => {
+      const violations = checkCodeowners(pinnedWith("*.mjs", "", "# a comment", "workflows"));
+      assert.equal(violations.length, 2);
+      assert.ok(violations[0].message.includes(`line ${FIRST_LINE_AFTER_PINS} "*.mjs"`), violations[0].message);
+      assert.ok(violations[1].message.includes(`line ${FIRST_LINE_AFTER_PINS + 3} "workflows"`), violations[1].message);
+    });
+
+    it("reports an ownerless * line after the pins even when the owned * above it still counts as the default", () => {
+      const violations = checkCodeowners(pinnedWith("*"));
+      assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
     });
 
     it("still requires an owned * rule when the only * line is ownerless", () => {
-      assert.deepEqual(rules(checkCodeowners(owners(...critical, "*"))), ["codeowners-default", ...everyCritical.map(() => "codeowners-critical-path")]);
+      const violations = checkCodeowners(owners(...critical, "*"));
+      assert.deepEqual(rules(violations), ["codeowners-default", "codeowners-critical-path"]);
+      // package.json and package-lock.json were never owned (no owned rule matches them): codeowners-default covers that.
+      assert.deepEqual(namedPaths(violations[1]), SIMULATED.filter((p) => !TOP_LEVEL_PATHS.includes(p)).sort());
     });
 
+    it("measures the pin per path: a gate pin placed after an ownerless glob protects that gate file only", () => {
+      const violations = checkCodeowners(pinnedWith("*.mjs", "/scripts/workflow-policy.mjs @a"));
+      assert.equal(violations.length, 1);
+      assert.deepEqual(namedPaths(violations[0]), ["scripts/check-workflows.mjs"]);
+    });
+
+    it("a path without an explicit pin form is owned through the last owned rule that matches it: an ownerless line after that rule strips it", () => {
+      const violations = checkCodeowners(pinnedWith("package.json"));
+      assert.deepEqual(rules(violations), ["codeowners-critical-path"]);
+      assert.deepEqual(namedPaths(violations[0]), ["package.json"]);
+    });
+  });
+
+  describe("last match wins: an ownerless line after a pin is reported even when a later owned line re-owns the path", () => {
+    it("the sequence /.github/workflows/ (ownerless) then /.github/workflows/ci.yml @o leaves the other workflow files ownerless, and the line is reported once", () => {
+      const violations = checkCodeowners(pinnedWith("/.github/workflows/", "/.github/workflows/ci.yml @o"));
+      assert.equal(violations.length, 1, JSON.stringify(violations));
+      const [{ message }] = violations;
+      assert.ok(message.includes(`line ${FIRST_LINE_AFTER_PINS} "/.github/workflows/"`) && message.includes("overrides ownership of"), message);
+      // ci.yml is pinned again by its exact path after the ownerless line, so it is not named.
+      assert.deepEqual(namedPaths(violations[0]), WORKFLOW_PATHS.filter((p) => p !== ".github/workflows/ci.yml"));
+    });
+
+    it("an owned line that is not an explicit pin form does not restore what an ownerless line stripped: the strip is reported as re-owned", () => {
+      const violations = checkCodeowners(pinnedWith("/scripts/", "/scripts/* @b"));
+      assert.equal(violations.length, 1, JSON.stringify(violations));
+      assert.deepEqual(namedPaths(violations[0]), [...GATE_PATHS].sort());
+      assert.ok(violations[0].message.includes("re-owns") && !violations[0].message.includes("overrides ownership of"), violations[0].message);
+    });
+
+    it("an owned line that names a path exactly pins it again: an ownerless line before it is harmless", () => {
+      assert.deepEqual(checkCodeowners(pinnedWith("/scripts/", "/scripts/workflow-policy.mjs @b", "/scripts/check-workflows.mjs @b")), []);
+    });
+
+    it("an ownerless * then an owned * again: reported for the paths with an explicit pin form, not for the ones owned only through *", () => {
+      const violations = checkCodeowners(pinnedWith("*", "* @a"));
+      assert.equal(violations.length, 1, JSON.stringify(violations));
+      const expected = SIMULATED.filter((p) => !TOP_LEVEL_PATHS.includes(p));
+      assert.deepEqual(namedPaths(violations[0]), [...expected].sort());
+    });
+  });
+
+  describe("an ownerless line that is harmless", () => {
     for (const [name, lines] of [
       ["the owned * rule last", [...critical, "* @a"]],
       ["the owned * rule in the middle", [critical[0], "* @a", ...critical.slice(1)]],
-      ["a later owned line with another owner", ["* @a", ...critical, "/scripts/ @b"]],
-      ["an ownerless line for a path that is not critical", ["* @a", ...critical, "/docs/", "/scripts/security/", "/scripts/other.mjs"]],
-      ["an ownerless line before the critical lines", ["* @a", "/scripts/", "/.github/", ...critical]],
-      ["owned glob lines after them (the owner is kept)", ["* @a", ...critical, "*.mjs @b", "/scripts/* @b", "**/x @b"]],
-      ["ownerless glob lines before the explicit lines", ["* @a", "*.mjs", "/scripts/*", "**/x", "/scripts/work?low.mjs", "/scripts/[a-z]*.mjs", ...critical]],
-      ["an ownerless glob inside a comment after them", ["* @a", ...critical, "#*.mjs", "# /scripts/*"]],
-      ["a blank line and an owned catch-all spelling after them", ["* @a", ...critical, "", "/** @b", "** @b", "/* @b"]],
-      ["an ownerless comment-only line after them", ["* @a", ...critical, "# /scripts/"]],
-      ["an ownerless line for a longer name sharing the prefix", ["* @a", ...critical, "/scripts-extra/", ".github-extra"]],
+      ["a later owned line with another owner (owners are not compared, only their presence)", ["* @a", ...critical, "/scripts/ @b"]],
+      ["an owned line that re-owns what an earlier line stripped before the pins", ["* @a", "/scripts/", ...critical]],
+      ["an ownerless line for a path that is not simulated", ["* @a", ...critical, "/docs/", "/scripts/security/", "/scripts/other.mjs", "/actions/other/action.yml", "/infra/other"]],
+      ["an ownerless line before the pins", ["* @a", "/scripts/", "/.github/", ...critical]],
+      ["ownerless globs before the pins", ["* @a", "*.mjs", "/scripts/*", "**/x", "/scripts/work?low.mjs", "workflows", "ci.yml", ...critical]],
+      ["an ownerless * before the owned * (the owned one is the last match)", ["*", "* @a", ...critical]],
+      ["an ownerless line inside a comment after the pins", ["* @a", ...critical, "#*.mjs", "# /scripts/*", "#workflows"]],
+      ["owned glob lines after the pins (the owner is kept)", ["* @a", ...critical, "*.mjs @b", "/scripts/* @b", "**/x @b", "*.md @o", "docs/**/*.md @o"]],
+      ["owned catch-all spellings after the pins, and a blank line", ["* @a", ...critical, "", "/** @b", "** @b", "/* @b"]],
+      ["an ownerless comment-only line after the pins", ["* @a", ...critical, "# /scripts/"]],
+      ["name prefixes that are not path ancestors", ["* @a", ...critical, "/in", "/act", "/.git", "/scripts/workflow-policy.m", "/scripts/workflow-policy.mjs.bak", "/scripts-extra/", ".github-extra", "/infra-x", "/package.jso", "/package.json.bak"]],
+      ["ownerless globs that match no simulated path", ["* @a", ...critical, "**/x", "/scripts/**/x", "/scripts/*/ nobody", "/scripts/work??low-policy.mjs", "/.github/workflows/*/", "*.md", "/docs/*", "/*/x.mjs"]],
+      ["an owned line below a critical directory", ["* @a", ...critical, "/.github/workflows/ @b", "/actions/x @b", "/actions-extra/y"]],
+      ["an escaped # file name", ["* @a", ...critical, "\\#x", "\\#x @a"]],
     ]) {
       it(`accepts ${name}`, () => {
         assert.deepEqual(checkCodeowners(owners(...lines)), []);
@@ -920,72 +1054,66 @@ describe("checkCodeowners", () => {
     }
   });
 
-  describe("last match wins: catch-all spellings, patterns below a critical path, and globs the matcher cannot evaluate", () => {
-    const overridden = (violations, target) => violations.filter((v) => v.message.includes("overrides ownership of") && v.message.includes(`"${target}"`));
-    const unevaluable = (violations, target) => violations.filter((v) => v.message.includes("unevaluable ownerless pattern") && v.message.includes(`"${target}"`));
+  describe("syntax GitHub does not evaluate fails loudly (rule codeowners-unsupported-pattern)", () => {
+    const unsupported = [
+      "/scripts/workflow-polic[y].mjs",
+      "/scripts/workflow-polic[y].mjs @a",
+      "/scripts/[a-z]*.mjs",
+      "[a-z]*.md @a",
+      "!/scripts/x",
+      "!/scripts/x @a",
+      "!workflows",
+      "/scripts/\\x @a",
+      "/scripts/\\*",
+      "/scripts/workflow-policy.mjs\\",
+      "\\#x\\y",
+      "scripts\\workflow-policy.mjs @a",
+      "/",
+      "// @a",
+    ];
 
-    for (const line of ["**", "/*", "/**", "** nobody", "/* # trailing comment"]) {
-      it(`treats the ownerless catch-all ${JSON.stringify(line)} after the critical lines as matching every critical path`, () => {
-        const violations = checkCodeowners(owners("* @a", ...critical, line));
-        assert.deepEqual(rules(violations), everyCritical.map(() => "codeowners-critical-path"));
-        for (const target of everyCritical) assert.equal(overridden(violations, target).length, 1, `${target}: ${JSON.stringify(violations)}`);
+    for (const line of unsupported) {
+      it(`reports ${JSON.stringify(line)} (owned or not) after the pins, naming the line and saying GitHub does not evaluate it and the policy cannot simulate it`, () => {
+        const violations = checkCodeowners(pinnedWith(line));
+        assert.deepEqual(rules(violations), ["codeowners-unsupported-pattern"], JSON.stringify(violations));
+        const [{ message, file }] = violations;
+        assert.equal(file, ".github/CODEOWNERS");
+        assert.ok(message.includes(`line ${FIRST_LINE_AFTER_PINS}`) && message.includes(`"${line.split(/\s+/)[0]}"`), message);
+        assert.ok(message.includes("GitHub does not evaluate") && message.includes("cannot simulate"), message);
+      });
+
+      it(`reports ${JSON.stringify(line)} before the pins too, and as the only violation`, () => {
+        const violations = checkCodeowners(owners("* @a", line, ...critical));
+        assert.deepEqual(rules(violations), ["codeowners-unsupported-pattern"], JSON.stringify(violations));
+        assert.ok(violations[0].message.includes("line 2"), violations[0].message);
       });
     }
 
-    for (const [line, target] of [
-      ["/.github/workflows/", ".github"],
-      ["/.github/workflows", ".github"],
-      ["/.github/workflows/**", ".github"],
-      ["/.github/workflows/ci.yml", ".github"],
-      [".github/CODEOWNERS", ".github"],
-      ["/.github/CODEOWNERS nobody", ".github"],
-      ["/actions/x", "actions"],
-      ["/actions/x/", "actions"],
-      ["/infra/stack/template.yml", "infra"],
-    ]) {
-      it(`treats the ownerless line ${JSON.stringify(line)}, below ${target}, as overriding ${target} (and only ${target})`, () => {
-        const violations = checkCodeowners(owners("* @a", ...critical, line));
-        assert.deepEqual(rules(violations), ["codeowners-critical-path"], JSON.stringify(violations));
-        assert.equal(overridden(violations, target).length, 1, JSON.stringify(violations));
-      });
-    }
-
-    it("accepts an owned line below a critical directory and a longer name sharing its prefix", () => {
-      assert.deepEqual(checkCodeowners(owners("* @a", ...critical, "/.github/workflows/ @b", "/actions/x @b", "/actions-extra/y")), []);
+    it("treats an unsupported rule as matching nothing: it neither strips nor re-owns a path", () => {
+      const violations = checkCodeowners(pinnedWith("/scripts/workflow-polic[y].mjs", "*.mjs"));
+      assert.deepEqual(rules(violations), ["codeowners-unsupported-pattern", "codeowners-critical-path"]);
+      assert.deepEqual(namedPaths(violations[1]), [...GATE_PATHS].sort());
     });
 
-    for (const line of ["*.mjs", "/scripts/*", "**/x", "/scripts/**/x", "scripts/work?low-policy.mjs", "/scripts/[wc]*.mjs", "/scripts/*/ nobody"]) {
-      it(`reports the ownerless glob ${JSON.stringify(line)} after the pins once per critical path, saying it may strip the owner`, () => {
-        const violations = checkCodeowners(owners("* @a", ...critical, line));
-        assert.deepEqual(rules(violations), everyCritical.map(() => "codeowners-critical-path"), JSON.stringify(violations));
-        for (const target of everyCritical) {
-          assert.equal(unevaluable(violations, target).length, 1, `${target}: ${JSON.stringify(violations)}`);
-        }
-        for (const { message, file } of violations) {
-          assert.equal(file, ".github/CODEOWNERS");
-          assert.ok(message.includes(`"${line.split(" ")[0]}"`) && message.includes("may strip its owner"), message);
-        }
-      });
-    }
-
-    it("reports an ownerless /.github/* both as an override of .github (it names a path below it) and as an unevaluable glob for every critical path", () => {
-      const violations = checkCodeowners(owners("* @a", ...critical, "/.github/*"));
-      assert.equal(overridden(violations, ".github").length, 1, JSON.stringify(violations));
-      for (const target of everyCritical) assert.equal(unevaluable(violations, target).length, 1, target);
-      assert.equal(violations.length, everyCritical.length + 1);
+    it("reports each unsupported line once, in line order", () => {
+      const violations = checkCodeowners(pinnedWith("!/a", "/b[c]", "/d\\e"));
+      assert.deepEqual(rules(violations), ["codeowners-unsupported-pattern", "codeowners-unsupported-pattern", "codeowners-unsupported-pattern"]);
+      assert.deepEqual(
+        violations.map((v) => /line (\d+)/.exec(v.message)[1]),
+        [0, 1, 2].map((offset) => String(FIRST_LINE_AFTER_PINS + offset)),
+      );
     });
 
-    it("measures 'after the pin' from the LAST explicit owned line of each target", () => {
-      const violations = checkCodeowners(owners("* @a", ...critical, "*.mjs", "/scripts/workflow-policy.mjs @a"));
-      assert.deepEqual(rules(violations), ["codeowners-critical-path", "codeowners-critical-path", "codeowners-critical-path", "codeowners-critical-path"]);
-      assert.equal(unevaluable(violations, "scripts/workflow-policy.mjs").length, 0, JSON.stringify(violations));
-      for (const target of everyCritical.filter((t) => t !== "scripts/workflow-policy.mjs")) assert.equal(unevaluable(violations, target).length, 1, target);
+    it("an unsupported pattern is never accepted as a pin", () => {
+      const lines = critical.filter((line) => !line.startsWith("scripts/workflow-policy.mjs"));
+      const violations = checkCodeowners(owners("* @a", ...lines, "/scripts/workflow-policy.mj[s] @a"));
+      assert.deepEqual(rules(violations), ["codeowners-critical-path", "codeowners-unsupported-pattern"]);
+      assert.ok(violations[0].message.includes('"scripts/workflow-policy.mjs"') && violations[0].message.includes("with an explicit line"), violations[0].message);
     });
 
-    it("reports both the override and the unevaluable glob when an ownerless directory line and an ownerless glob both follow the pin", () => {
-      const violations = checkCodeowners(owners("* @a", ...critical, "/.github/", "*.md"));
-      assert.equal(overridden(violations, ".github").length, 1, JSON.stringify(violations));
-      assert.equal(unevaluable(violations, ".github").length, 1, JSON.stringify(violations));
+    it("a # inside a rule is not the escape: only a leading backslash-hash is supported", () => {
+      assert.deepEqual(checkCodeowners(pinnedWith("\\#x")), []);
+      assert.deepEqual(rules(checkCodeowners(pinnedWith("\\#x\\#y"))), ["codeowners-unsupported-pattern"]);
     });
   });
 

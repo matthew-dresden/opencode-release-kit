@@ -28,6 +28,27 @@ export const EXPECTED_REQUIRED_WORKFLOW_CHECKS = {
 export const EXPECTED_CODEOWNERS_CRITICAL_PATHS = [".github", "actions", "infra"];
 export const EXPECTED_CODEOWNERS_CRITICAL_FILES = ["scripts/check-workflows.mjs", "scripts/workflow-policy.mjs"];
 
+// The concrete paths whose effective CODEOWNERS owner the policy simulates (it
+// evaluates every rule, last match wins, for each of them): the gate scripts,
+// CODEOWNERS itself, every required workflow file, the package files, and one
+// representative probe path under each critical directory. The probe segment
+// is the name the probe paths use.
+export const EXPECTED_CODEOWNERS_PROBE = "probe";
+export const EXPECTED_CODEOWNERS_SIMULATED_PATHS = [
+  ".github/CODEOWNERS",
+  ".github/probe",
+  ".github/workflows/actionlint.yml",
+  ".github/workflows/ci.yml",
+  ".github/workflows/codeql.yml",
+  ".github/workflows/security.yml",
+  "actions/probe/action.yml",
+  "infra/probe",
+  "package-lock.json",
+  "package.json",
+  "scripts/check-workflows.mjs",
+  "scripts/workflow-policy.mjs",
+];
+
 export const EXPECTED_GOVERNANCE_FILES = [
   ".editorconfig",
   ".github/CODEOWNERS",

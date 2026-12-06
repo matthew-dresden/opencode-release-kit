@@ -61,6 +61,9 @@ export const REQUIRED_WORKFLOW_CHECKS = {
 // The workflow files the repository must always ship (the keys above).
 export const REQUIRED_WORKFLOWS = Object.keys(REQUIRED_WORKFLOW_CHECKS);
 
+// The CODEOWNERS file, relative to the repository root.
+const CODEOWNERS_FILE = ".github/CODEOWNERS";
+
 // Governance and tooling files that must exist and be non-empty.
 export const GOVERNANCE_FILES = [
   "README.md",
@@ -73,7 +76,7 @@ export const GOVERNANCE_FILES = [
   ".gitignore",
   ".gitleaks.toml",
   ".gitleaks-baseline.json",
-  ".github/CODEOWNERS",
+  CODEOWNERS_FILE,
   ".github/dependabot.yml",
   ".github/PULL_REQUEST_TEMPLATE.md",
   ".github/ISSUE_TEMPLATE/bug_report.md",
@@ -90,13 +93,32 @@ export const GOVERNANCE_FILES = [
 export const REQUIRED_DEPENDABOT_ECOSYSTEMS = ["github-actions", "npm"];
 
 // What CODEOWNERS must name explicitly (beyond the `*` default), each with at
-// least one owner on the line that is last-match-wins effective for it.
+// least one owner on an explicit line.
 // Directories: accepted as `dir`, `/dir`, `dir/` and `dir/**`.
 export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions"];
 // The gate itself (the policy and its CLI): accepted ONLY as the exact path,
 // with or without the leading `/`; `/file/` and `/file/**` are directory forms
 // that GitHub never applies to a file.
 export const CODEOWNERS_CRITICAL_FILES = ["scripts/workflow-policy.mjs", "scripts/check-workflows.mjs"];
+// The path segment of the representative probe path under each critical
+// directory (a stand-in for "some file there"; see CODEOWNERS_SIMULATED_PATHS).
+export const CODEOWNERS_CRITICAL_PROBE = "probe";
+// The concrete paths whose effective owner the CODEOWNERS simulation computes
+// (every rule evaluated in order, last match wins): the two gate scripts,
+// CODEOWNERS itself, every required workflow file, the package files, and one
+// probe path under each critical directory. For each, the last matching rule
+// must carry a valid owner and no ownerless rule may sit after its pin (see
+// checkCodeowners).
+export const CODEOWNERS_SIMULATED_PATHS = [
+  ...CODEOWNERS_CRITICAL_FILES,
+  CODEOWNERS_FILE,
+  ...REQUIRED_WORKFLOWS.map((name) => `.github/workflows/${name}`),
+  "package.json",
+  "package-lock.json",
+  `.github/${CODEOWNERS_CRITICAL_PROBE}`,
+  `actions/${CODEOWNERS_CRITICAL_PROBE}/action.yml`,
+  `infra/${CODEOWNERS_CRITICAL_PROBE}`,
+];
 
 // The repository variable naming the release bot, whose pull requests are
 // exempt from the version-immutability job in ci.yml. Unset means nobody is
@@ -733,82 +755,210 @@ export function checkReleaseBotLogin(value, file = RELEASE_BOT_LOGIN_VARIABLE) {
   ];
 }
 
-// A CODEOWNERS pattern without its leading `/` and its trailing `/**` or `/`.
+// ---------------------------------------------------------------------------
+// CODEOWNERS: a faithful simulation of how GitHub evaluates the file.
+//
+// A rule is `pattern owner...`; the LAST rule whose pattern matches a path owns
+// it. Patterns are gitignore-style, as GitHub documents them:
+//   - a pattern with no slash other than a trailing one (`ci.yml`, `workflows`,
+//     `workflows/`, `*.mjs`) matches at any depth; a slash at the start or in
+//     the middle anchors the pattern to the repository root (a leading `/` is
+//     only the anchor);
+//   - a trailing `/` means a directory: everything inside it, recursively, and
+//     never a file of that name;
+//   - `*` matches any run of characters except `/`, `?` one character except
+//     `/`; `**` as a whole segment matches zero or more directories (a leading
+//     `**/`, an inner `/**/`) or, as the last segment, everything inside; `**`
+//     inside a name behaves like `*`;
+//   - a pattern matches a path if it matches the path itself, or an ancestor
+//     directory of the path when the pattern's last segment has no glob
+//     character (so `/scripts`, `scripts/` and `workflows` own everything
+//     below) or the pattern ends with `/` or `/**`. A pattern whose last segment
+//     is a glob (`/docs/*`, `*.mjs`) matches only paths themselves: `/docs/*`
+//     owns direct children only, and `/*` only top-level entries.
+// Matching is case-sensitive. GitHub does not support `[ ]` character classes,
+// a leading `!` negation or backslash escapes other than a leading `\#`; the
+// simulation cannot evaluate them, so such a pattern is refused (see
+// compileCodeownersPattern) and checkCodeowners reports it. Owners are checked
+// for presence and syntax only (CODEOWNER); whether an owner exists, or whether
+// two lines name different owners, is never verified.
+// ---------------------------------------------------------------------------
+
+const CODEOWNERS_GLOBSTAR = Symbol("**");
+const CODEOWNERS_GLOB_CHARACTER = /[*?]/;
+const REGEXP_SPECIAL = /[.+^${}()|\]\\]/g;
+// Pattern syntax GitHub does not evaluate, each with the reason reported.
+const CODEOWNERS_UNSUPPORTED_SYNTAX = [
+  [(pattern) => pattern.includes("["), "a [ ] character class"],
+  [(pattern) => pattern.startsWith("!"), "a leading ! negation"],
+  [(pattern) => pattern.includes("\\"), "a backslash escape (only a leading \\# is supported)"],
+];
+
+// A path segment with `*` and `?` as wildcards, every other character literal.
+function segmentExpression(segment) {
+  const source = [...segment.replace(/\*+/g, "*")]
+    .map((character) => {
+      if (character === "*") return "[^/]*";
+      if (character === "?") return "[^/]";
+      return character.replace(REGEXP_SPECIAL, "\\$&");
+    })
+    .join("");
+  return new RegExp(`^${source}$`, "u");
+}
+
+// Whether the pattern parts match the whole segment list. A `**` part matches
+// zero or more segments, but at least one when it is the last part (`a/**`
+// owns what is inside `a`, not `a` itself).
+function matchSegments(parts, partIndex, segments, segmentIndex) {
+  if (partIndex === parts.length) return segmentIndex === segments.length;
+  const part = parts[partIndex];
+  if (part === CODEOWNERS_GLOBSTAR) {
+    const minimum = partIndex === parts.length - 1 ? 1 : 0;
+    for (let next = segmentIndex + minimum; next <= segments.length; next += 1) {
+      if (matchSegments(parts, partIndex + 1, segments, next)) return true;
+    }
+    return false;
+  }
+  return segmentIndex < segments.length && part.test(segments[segmentIndex]) && matchSegments(parts, partIndex + 1, segments, segmentIndex + 1);
+}
+
+// Compiles one CODEOWNERS pattern. Returns `{ matches(path) }` for a pattern
+// the simulation evaluates (path: repository-relative, forward slashes), or
+// `{ unsupported }` naming the syntax it refuses: it never guesses.
+export function compileCodeownersPattern(rawPattern) {
+  const pattern = rawPattern.startsWith("\\#") ? rawPattern.slice(1) : rawPattern;
+  const refused = CODEOWNERS_UNSUPPORTED_SYNTAX.find(([isUnsupported]) => isUnsupported(pattern));
+  if (refused !== undefined) return { unsupported: refused[1] };
+  const directory = pattern.endsWith("/");
+  const body = directory ? pattern.slice(0, -1) : pattern;
+  const segments = body.split("/").filter((segment) => segment !== "");
+  if (segments.length === 0) return { unsupported: "a pattern with no path segment" };
+  const anchored = body.includes("/");
+  const last = segments.at(-1);
+  const matchesAncestors = directory || last === "**" || !CODEOWNERS_GLOB_CHARACTER.test(last);
+  const parts = [...(anchored ? [] : ["**"]), ...segments].map((segment) => (segment === "**" ? CODEOWNERS_GLOBSTAR : segmentExpression(segment)));
+  return {
+    matches(file) {
+      const fileSegments = file.split("/");
+      const matchesPrefix = (length) => matchSegments(parts, 0, fileSegments.slice(0, length), 0);
+      if (!directory && matchesPrefix(fileSegments.length)) return true;
+      if (!matchesAncestors) return false;
+      for (let length = 1; length < fileSegments.length; length += 1) {
+        if (matchesPrefix(length)) return true;
+      }
+      return false;
+    },
+  };
+}
+
+// The rules of a CODEOWNERS text, in order: { line, pattern, owned, matches |
+// unsupported }. `owned` means every token after the pattern is a valid owner
+// (and there is at least one).
+function parseCodeownersRules(text) {
+  return text.split(/\r?\n/).flatMap((raw, index) => {
+    // A trailing comment is cut so its words are never read as owners; a stray
+    // line break inside it keeps the whole line (and so fails closed) because
+    // "." does not cross it.
+    const [pattern, ...owners] = raw.replace(/\s+#.*$/, "").trim().split(/\s+/);
+    // A blank line and a comment line (its pattern starts with "#") are no rule.
+    if (pattern === "" || pattern.startsWith("#")) return [];
+    return [{ line: index + 1, pattern, owned: owners.length > 0 && owners.every((owner) => CODEOWNER.test(owner)), ...compileCodeownersPattern(pattern) }];
+  });
+}
+
+// A CODEOWNERS pattern without its leading `/` and its trailing `/**` or `/`:
+// the spelling of an explicit pin of a directory.
 function normalizeOwnedPath(pattern) {
   return pattern.replace(/^\//, "").replace(/(?:\/\*\*|\/)$/, "");
 }
 
-// The spellings of "every path": they match every target.
-const CODEOWNERS_CATCH_ALL = ["*", "**", "/*", "/**"];
-// A glob character the matcher below cannot evaluate, left in a normalized pattern.
-const UNEVALUABLE_GLOB = /[*?[]/;
+const isExactPathPin = (pattern, target) => pattern.replace(/^\//, "") === target;
 
-// The restricted matcher used for last-match-wins: a catch-all spelling matches
-// everything; any other pattern matches a target equal to its normalized form,
-// below it as a directory, or ABOVE it (the pattern names a path below the
-// target, such as `/.github/workflows/` for `.github`, so it can strip the
-// owner of part of the target). Other glob forms are not evaluated, see
-// isUnevaluableGlob.
-function codeownersPatternMatches(pattern, target) {
-  if (CODEOWNERS_CATCH_ALL.includes(pattern)) return true;
-  const base = normalizeOwnedPath(pattern);
-  return base === target || target.startsWith(`${base}/`) || base.startsWith(`${target}/`);
+// Whether `pattern` is an explicit pin spelling for the concrete path: its exact
+// path, or an accepted spelling of a critical directory that holds it.
+const isExplicitPinFor = (pattern, file) =>
+  isExactPathPin(pattern, file) || CODEOWNERS_CRITICAL_PATHS.some((directory) => file.startsWith(`${directory}/`) && normalizeOwnedPath(pattern) === directory);
+
+// A critical directory or gate file must be named by an explicit owned line in
+// an accepted spelling (the pin), so a future change to the `*` rule can never
+// silently drop review of it.
+function checkExplicitPin(file, rules, target, isExplicitForm) {
+  if (rules.some(({ pattern, owned }) => owned && isExplicitForm(pattern))) return [];
+  return [violation(file, "codeowners-critical-path", `CODEOWNERS must own "${target}" with an explicit line`)];
 }
 
-// A pattern the matcher cannot evaluate: a `*` inside a name or a trailing
-// `/*`, a `?`, a `[`, a `**` in the middle (`*.mjs`, `/scripts/*`, `**/x`).
-function isUnevaluableGlob(pattern) {
-  return !CODEOWNERS_CATCH_ALL.includes(pattern) && UNEVALUABLE_GLOB.test(normalizeOwnedPath(pattern));
+const quotedList = (paths) => paths.map((path_) => `"${path_}"`).join(", ");
+
+function stripMessage({ line, pattern }, overridden, reowned) {
+  const head = `CODEOWNERS line ${line} "${pattern}" has no valid owner`;
+  const tail = "give it an owner or move it above the explicit lines";
+  const reownedClause = `matches ${quotedList(reowned)} after the line that owns ${reowned.length === 1 ? "it" : "them"}, and a later owned line re-owns ${reowned.length === 1 ? "it" : "them"}, which is not enough: an ownerless line below a pin is not allowed`;
+  if (reowned.length === 0) return `${head} and overrides ownership of ${quotedList(overridden)} (CODEOWNERS is last-match-wins); ${tail}`;
+  if (overridden.length === 0) return `${head} and ${reownedClause}; ${tail}`;
+  return `${head} and overrides ownership of ${quotedList(overridden)} (CODEOWNERS is last-match-wins); it also ${reownedClause}; ${tail}`;
 }
 
-// CODEOWNERS is last-match-wins. For every critical directory and file: an
-// explicit owned line in an accepted form (the pin) must exist; the LAST rule
-// that matches the target (restricted matcher above) must carry a valid owner,
-// so a later ownerless line (a `*`, a `/scripts/`, a `/.github/workflows/`, ...)
-// cannot strip its ownership; and no ownerless rule after the LAST pin may be a
-// glob the matcher cannot evaluate, because it might match the target. Owned
-// glob lines are fine: owners are not compared, only their presence.
-function checkCriticalOwnership(file, rules, target, isExplicitForm) {
-  const pin = rules.findLastIndex(({ pattern, owned }) => owned && isExplicitForm(pattern));
-  if (pin === -1) {
-    return [violation(file, "codeowners-critical-path", `CODEOWNERS must own "${target}" with an explicit line`)];
-  }
-  const violations = [];
-  const effective = rules.findLast(({ pattern }) => codeownersPatternMatches(pattern, target));
-  if (!effective.owned) {
-    violations.push(violation(file, "codeowners-critical-path", `a later CODEOWNERS line "${effective.pattern}" overrides ownership of "${target}" and has no valid owner (CODEOWNERS is last-match-wins); give it an owner or move it above the explicit line`));
-  }
-  for (const { pattern, owned } of rules.slice(pin + 1)) {
-    if (!owned && isUnevaluableGlob(pattern)) {
-      violations.push(violation(file, "codeowners-critical-path", `CODEOWNERS line "${pattern}" comes after the explicit line for "${target}" and is an unevaluable ownerless pattern (a glob this policy cannot match): after the pin it may strip its owner (CODEOWNERS is last-match-wins); give it an owner or move it above the explicit line`));
+// For every simulated path, the ownerless rules that matter. The pin of a path
+// is the last owned rule that matches it and is an explicit pin spelling for it
+// (for a path with none, the last owned rule that matches it). An ownerless
+// rule matching the path AFTER its pin is reported, whether it is the path's
+// effective rule (it overrides the owner: last match wins) or a later owned
+// rule re-owns the path (the line is still a strip of everything it matches
+// that the later line does not name). An ownerless rule BEFORE the pin is
+// harmless. A path that no owned rule matches is skipped: it was never owned,
+// which a missing `*` default (codeowners-default) or a missing pin already
+// reports. One violation per ownerless line, listing the paths it affects.
+function checkSimulatedOwnership(file, rules) {
+  const affected = new Map();
+  const note = (index, kind, simulated) => {
+    if (!affected.has(index)) affected.set(index, { overridden: [], reowned: [] });
+    affected.get(index)[kind].push(simulated);
+  };
+  for (const simulated of CODEOWNERS_SIMULATED_PATHS) {
+    const matching = rules.flatMap((rule, index) => (rule.matches !== undefined && rule.matches(simulated) ? [index] : []));
+    const owned = matching.filter((index) => rules[index].owned);
+    // No owned rule matches: the path was never owned, which a missing `*`
+    // default (codeowners-default) or a missing pin already reports.
+    if (owned.length === 0) continue;
+    const explicit = owned.filter((index) => isExplicitPinFor(rules[index].pattern, simulated));
+    const pin = (explicit.length > 0 ? explicit : owned).at(-1);
+    const effective = matching.at(-1);
+    for (const index of matching.filter((candidate) => !rules[candidate].owned && candidate > pin)) {
+      note(index, index === effective ? "overridden" : "reowned", simulated);
     }
   }
-  return violations;
+  return [...affected]
+    .sort(([a], [b]) => a - b)
+    .map(([index, { overridden, reowned }]) => violation(file, "codeowners-critical-path", stripMessage(rules[index], overridden, reowned)));
 }
 
-// CODEOWNERS must own `*` and name the critical directories and files
-// explicitly, and no later line may strip their owner (see above).
-export function checkCodeowners(text, file = ".github/CODEOWNERS") {
-  const rules = text
-    .split(/\r?\n/)
-    // A trailing comment is cut so its words are never read as owners; a stray
-    // line break inside it keeps the whole line (and so fails closed) because
-    // "." does not cross it.
-    .map((line) => line.replace(/\s+#.*$/, "").trim())
-    .map((line) => line.split(/\s+/))
-    .map(([pattern, ...owners]) => ({ pattern, owned: owners.length > 0 && owners.every((owner) => CODEOWNER.test(owner)) }))
-    // A blank line and a comment line (its pattern starts with "#") are no rule.
-    .filter(({ pattern }) => pattern !== "" && !pattern.startsWith("#"));
+// A rule the simulation cannot evaluate is reported whatever its owners: it
+// could strip the owner of a critical path in a way nothing here can see.
+function checkUnsupportedPatterns(file, rules) {
+  return rules
+    .filter(({ unsupported }) => unsupported !== undefined)
+    .map(({ line, pattern, unsupported }) =>
+      violation(file, "codeowners-unsupported-pattern", `CODEOWNERS line ${line} "${pattern}" uses ${unsupported}, which GitHub does not evaluate as written, and this policy cannot simulate it; rewrite it with the supported syntax (/, *, ?, ** and a leading \\#), because a pattern that is not simulated could silently strip the owner of a critical path`),
+    );
+}
+
+// CODEOWNERS must own `*`, name the critical directories and gate files with
+// explicit owned lines, give every simulated path an effective owner (see
+// checkSimulatedOwnership), and use only syntax the simulation can evaluate.
+export function checkCodeowners(text, file = CODEOWNERS_FILE) {
+  const rules = parseCodeownersRules(text);
   const violations = [];
   if (!rules.some(({ pattern, owned }) => pattern === "*" && owned)) {
     violations.push(violation(file, "codeowners-default", 'CODEOWNERS must contain a "*" rule with at least one owner'));
   }
   for (const directory of CODEOWNERS_CRITICAL_PATHS) {
-    violations.push(...checkCriticalOwnership(file, rules, directory, (pattern) => normalizeOwnedPath(pattern) === directory));
+    violations.push(...checkExplicitPin(file, rules, directory, (pattern) => normalizeOwnedPath(pattern) === directory));
   }
   for (const criticalFile of CODEOWNERS_CRITICAL_FILES) {
-    violations.push(...checkCriticalOwnership(file, rules, criticalFile, (pattern) => pattern.replace(/^\//, "") === criticalFile));
+    violations.push(...checkExplicitPin(file, rules, criticalFile, (pattern) => isExactPathPin(pattern, criticalFile)));
   }
+  violations.push(...checkUnsupportedPatterns(file, rules));
+  violations.push(...checkSimulatedOwnership(file, rules));
   return violations;
 }
 
@@ -967,7 +1117,7 @@ export function checkRepository(root, { releaseBotLogin } = {}) {
 
   const contentChecks = [
     [".github/dependabot.yml", checkDependabot],
-    [".github/CODEOWNERS", checkCodeowners],
+    [CODEOWNERS_FILE, checkCodeowners],
     [GITLEAKS_BASELINE_FILE, checkGitleaksBaseline],
     [GITLEAKS_CONFIG_FILE, checkGitleaksConfig],
   ];
