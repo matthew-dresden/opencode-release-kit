@@ -29,6 +29,8 @@ const rulesOf = (text, file = "fixture.yml") => checkWorkflow(file, text).map((v
 
 // The owner-approved allowlist a fixture named fixture.yml would need for the privileged triggers.
 const APPROVED = { privilegedAllowlist: ["fixture.yml"] };
+const checkApproved = (text) => checkWorkflow("fixture.yml", text, APPROVED);
+const approvedRulesOf = (text) => checkApproved(text).map((v) => v.rule);
 
 // A local `uses:` as a step of a known-good workflow, and as a whole job.
 const asStep = (uses) => workflow({ checkoutUses: JSON.stringify(uses), checkoutWith: "" });
@@ -678,8 +680,6 @@ describe("event-interpolation-in-run", () => {
 
 describe("privileged-trigger-checkout", () => {
   // This block tests the checkout rules alone, so the fixture is approved for the privileged trigger.
-  const checkApproved = (text) => checkWorkflow("fixture.yml", text, APPROVED);
-  const rulesOf = (text) => checkApproved(text).map((v) => v.rule);
   const triggers = [
     ["pull_request_target (mapping)", "on:\n  pull_request_target:"],
     ["pull_request_target (string)", "on: pull_request_target"],
@@ -735,7 +735,7 @@ describe("privileged-trigger-checkout", () => {
       checkoutUses: `Actions/Checkout@${SHA} # v1.2.3`,
       checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.head_ref }}"',
     });
-    assert.deepEqual(rulesOf(text), ["privileged-trigger-checkout"]);
+    assert.deepEqual(approvedRulesOf(text), ["privileged-trigger-checkout"]);
   });
 
   it("flags every offending checkout step", () => {
@@ -745,7 +745,7 @@ describe("privileged-trigger-checkout", () => {
       checkoutWith: 'with:\n          persist-credentials: false\n          ref: "${{ github.head_ref }}"',
       steps: bad,
     });
-    assert.deepEqual(rulesOf(text), ["privileged-trigger-checkout", "privileged-trigger-checkout"]);
+    assert.deepEqual(approvedRulesOf(text), ["privileged-trigger-checkout", "privileged-trigger-checkout"]);
   });
 
   const allowed = [
@@ -758,7 +758,7 @@ describe("privileged-trigger-checkout", () => {
   ];
   for (const [name, options] of allowed) {
     it(`allows ${name}`, () => {
-      assert.deepEqual(rulesOf(workflow(options)), []);
+      assert.deepEqual(approvedRulesOf(workflow(options)), []);
     });
   }
 
@@ -767,7 +767,7 @@ describe("privileged-trigger-checkout", () => {
       on: "on:\n  pull_request_target:",
       steps: `- uses: ./actions/local\n        with:\n          ref: \${{ github.event.pull_request.head.sha }}`,
     });
-    assert.deepEqual(rulesOf(text), []);
+    assert.deepEqual(approvedRulesOf(text), []);
   });
 });
 
@@ -1550,8 +1550,6 @@ describe("unpinned-container-image", () => {
 
 describe("privileged triggers: derived refs and run bodies", () => {
   // This block tests the checkout rules alone, so the fixture is approved for the privileged trigger.
-  const checkApproved = (text) => checkWorkflow("fixture.yml", text, APPROVED);
-  const rulesOf = (text) => checkApproved(text).map((v) => v.rule);
   const PRT = "on:\n  pull_request_target:";
   const WR = "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]";
   const checkoutWith = (key, value) => `with:\n          persist-credentials: false\n          ${key}: "${value}"`;
@@ -1572,22 +1570,22 @@ describe("privileged triggers: derived refs and run bodies", () => {
   }
 
   it("does not treat a literal branch name that merely starts with env as derived", () => {
-    assert.deepEqual(rulesOf(workflow({ on: PRT, checkoutWith: "with:\n          persist-credentials: false\n          ref: env-main" })), []);
+    assert.deepEqual(approvedRulesOf(workflow({ on: PRT, checkoutWith: "with:\n          persist-credentials: false\n          ref: env-main" })), []);
   });
 
   const notDerived = ["matrix.env.x", "matrix.steps.x", "matrix.needs.x", "environment", "stepsx", "needsx"];
   for (const expression of notDerived) {
     it(`does not treat \${{ ${expression} }} as derived from env/steps/needs`, () => {
-      assert.deepEqual(rulesOf(workflow({ on: PRT, checkoutWith: checkoutWith("ref", `\${{ ${expression} }}`) })), []);
+      assert.deepEqual(approvedRulesOf(workflow({ on: PRT, checkoutWith: checkoutWith("ref", `\${{ ${expression} }}`) })), []);
     });
   }
 
   it("does not flag matrix-derived refs", () => {
-    assert.deepEqual(rulesOf(workflow({ on: PRT, checkoutWith: checkoutWith("ref", "${{ matrix.ref }}") })), []);
+    assert.deepEqual(approvedRulesOf(workflow({ on: PRT, checkoutWith: checkoutWith("ref", "${{ matrix.ref }}") })), []);
   });
 
   it("allows derived refs in a pull_request workflow", () => {
-    assert.deepEqual(rulesOf(workflow({ on: "on:\n  pull_request:", checkoutWith: checkoutWith("ref", "${{ env.REF }}") })), []);
+    assert.deepEqual(approvedRulesOf(workflow({ on: "on:\n  pull_request:", checkoutWith: checkoutWith("ref", "${{ env.REF }}") })), []);
   });
 
   const forbiddenRuns = [
@@ -1666,13 +1664,13 @@ describe("privileged triggers: derived refs and run bodies", () => {
   ];
   for (const [name, script] of allowedRuns) {
     it(`allows ${name} in a pull_request_target run body`, () => {
-      assert.deepEqual(rulesOf(workflow({ on: PRT, steps: runScript(script) })), []);
+      assert.deepEqual(approvedRulesOf(workflow({ on: PRT, steps: runScript(script) })), []);
     });
   }
 
   it("allows gh pr checkout and PR-ref fetches in a pull_request workflow (the rule is for privileged triggers)", () => {
     const text = workflow({ on: "on:\n  pull_request:", steps: runScript("gh pr checkout 1\ngit fetch origin refs/pull/1/head") });
-    assert.deepEqual(rulesOf(text), []);
+    assert.deepEqual(approvedRulesOf(text), []);
   });
 });
 
@@ -1733,13 +1731,24 @@ describe("composite actions", () => {
       assert.ok(violations[0].message.includes("actions/x/action.yml") && violations[0].message.includes(`"${using}"`), violations[0].message);
       assert.ok(violations[0].message.includes("only composite actions may live in the scanned roots"), violations[0].message);
       assert.ok(violations[0].message.includes("node and docker action code is not scanned"), violations[0].message);
+      assert.ok(violations[0].message.includes("the repository root's action file, actions/ and .github/"), violations[0].message);
     });
   }
 
-  for (const [name, using] of [["missing", ""], ["null", "using:\n"], ["a number", "using: 5\n"], ["a boolean", "using: true\n"], ["a list", "using: [composite]\n"], ["a mapping", "using: {a: b}\n"]]) {
-    it(`throws, naming the file, when runs.using is ${name}`, () => {
+  for (const [name, using, found] of [
+    ["missing", "", "null"],
+    ["null", "using:\n", "null"],
+    ["a number", "using: 5\n", "5"],
+    ["a boolean", "using: true\n", "true"],
+    ["a list", "using: [composite]\n", '["composite"]'],
+    ["a mapping", "using: {a: b}\n", '{"a":"b"}'],
+  ]) {
+    it(`throws, naming the file and the value found, when runs.using is ${name}`, () => {
       const text = `name: x\ndescription: d\nruns:\n  ${using.replace(/\n$/, "")}\n  steps: []\n`;
-      assert.throws(() => checkAction("actions/x/action.yml", text), /actions\/x\/action\.yml: action runs\.using must be a string/);
+      assert.throws(
+        () => checkAction("actions/x/action.yml", text),
+        (error) => error.message === `actions/x/action.yml: action runs.using must be a string (found: ${found})`,
+      );
     });
   }
 

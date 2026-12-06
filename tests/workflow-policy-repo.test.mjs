@@ -2,7 +2,7 @@
 // lists, dependabot, CODEOWNERS, the gitleaks configuration, composite
 // actions, and the checkRepository wiring that ties them together.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
@@ -56,6 +56,7 @@ import {
   makeTempDir,
   runScript,
   scratchRepo,
+  symlinkAt,
   workflow,
   writeRepoFile,
 } from "./helpers/fixtures.mjs";
@@ -403,32 +404,28 @@ describe("checkRepository: symlinks under the action search roots", () => {
     writeRepoFile(dir, "tools/file.yml", "x: 1\n");
     return dir;
   }
-  const link = (dir, target, rel) => {
-    mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
-    symlinkSync(target, path.join(dir, rel));
-  };
 
   it("reports a symlinked action file under its relative path, and does not follow it", () => {
     const dir = repoWithTarget();
-    link(dir, "../../tools/real/action.yml", "actions/x/action.yml");
+    symlinkAt(dir, "../../tools/real/action.yml", "actions/x/action.yml");
     const violations = checkRepository(dir);
     assert.deepEqual(located(violations), ["actions/x/action.yml:symlink-in-action-roots"]);
-    assert.ok(violations[0].message.includes("actions/x/action.yml") && violations[0].message.includes("symbolic link"), violations[0].message);
+    assert.ok(violations[0].message.includes("actions/x/action.yml") && violations[0].message.includes("symbolic link") && violations[0].message.includes("which the scan never follows"), violations[0].message);
     assert.deepEqual(listActionFiles(dir), []);
   });
 
   it("reports a symlinked directory and does not follow it (the bad action behind it is not read)", () => {
     const dir = repoWithTarget();
-    link(dir, "../tools/real", "actions/linked");
+    symlinkAt(dir, "../tools/real", "actions/linked");
     assert.deepEqual(located(checkRepository(dir)), ["actions/linked:symlink-in-action-roots"]);
     assert.deepEqual(listActionFiles(dir), []);
   });
 
   it("reports a symlink under .github, below a subdirectory and inside a node_modules directory", () => {
     const dir = repoWithTarget();
-    link(dir, "../../tools/real", ".github/actions/ln");
-    link(dir, "../../../tools/file.yml", ".github/workflows/sub/deep.yml");
-    link(dir, "../../tools/real", "actions/node_modules/pkg");
+    symlinkAt(dir, "../../tools/real", ".github/actions/ln");
+    symlinkAt(dir, "../../../tools/file.yml", ".github/workflows/sub/deep.yml");
+    symlinkAt(dir, "../../tools/real", "actions/node_modules/pkg");
     assert.deepEqual(located(checkRepository(dir)), [
       ".github/actions/ln:symlink-in-action-roots",
       ".github/workflows/sub/deep.yml:symlink-in-action-roots",
@@ -438,39 +435,39 @@ describe("checkRepository: symlinks under the action search roots", () => {
 
   it("reports a symlinked workflow file in .github/workflows", () => {
     const dir = repoWithTarget();
-    link(dir, "ci.yml", ".github/workflows/alias.yml");
+    symlinkAt(dir, "ci.yml", ".github/workflows/alias.yml");
     assert.deepEqual(located(checkRepository(dir)), [".github/workflows/alias.yml:symlink-in-action-roots"]);
   });
 
   it("reports a dangling symlink (nothing is silently skipped)", () => {
     const dir = repoWithTarget();
-    link(dir, "../nowhere", "actions/dangling");
+    symlinkAt(dir, "../nowhere", "actions/dangling");
     assert.deepEqual(located(checkRepository(dir)), ["actions/dangling:symlink-in-action-roots"]);
   });
 
   it("reports a search root that is itself a symlink, and does not walk through it", () => {
     const dir = repoWithTarget();
-    link(dir, "tools", "actions");
+    symlinkAt(dir, "tools", "actions");
     assert.deepEqual(located(checkRepository(dir)), ["actions:symlink-in-action-roots"]);
     assert.deepEqual(listActionFiles(dir), []);
   });
 
   it("reports a dangling search root symlink", () => {
     const dir = repoWithTarget();
-    link(dir, "nowhere", "actions");
+    symlinkAt(dir, "nowhere", "actions");
     assert.deepEqual(located(checkRepository(dir)), ["actions:symlink-in-action-roots"]);
   });
 
   it("does not report a symlink outside the action roots", () => {
     const dir = repoWithTarget();
-    link(dir, "tools/real", "docs-link");
+    symlinkAt(dir, "tools/real", "docs-link");
     assert.deepEqual(checkRepository(dir), []);
   });
 
   it("reports every symlink in sorted order, one violation each", () => {
     const dir = repoWithTarget();
-    link(dir, "../tools/file.yml", "actions/b.yml");
-    link(dir, "../tools/file.yml", "actions/a.yml");
+    symlinkAt(dir, "../tools/file.yml", "actions/b.yml");
+    symlinkAt(dir, "../tools/file.yml", "actions/a.yml");
     assert.deepEqual(located(checkRepository(dir)), ["actions/a.yml:symlink-in-action-roots", "actions/b.yml:symlink-in-action-roots"]);
   });
 });
@@ -592,6 +589,7 @@ describe("checkRepository: only composite actions may live in the scanned roots"
       const { message } = violations[0];
       assert.ok(message.includes(rel) && message.includes(`"${using}"`), message);
       assert.ok(message.includes("only composite actions may live") && message.includes("not scanned"), message);
+      assert.ok(message.includes("the repository root's action file"), message);
     });
   }
 
@@ -603,8 +601,6 @@ describe("checkRepository: only composite actions may live in the scanned roots"
 });
 
 describe("checkRepository: the repository root's own action file is scanned", () => {
-  const symlinkAt = (dir, target, rel) => symlinkSync(target, path.join(dir, rel));
-
   for (const name of ["action.yml", "action.yaml", "ACTION.YML", "Action.Yaml"]) {
     it(`reports a bad composite action ${name} in the repository root under its bare name`, () => {
       const dir = scratchRepo();
@@ -653,7 +649,7 @@ describe("checkRepository: the repository root's own action file is scanned", ()
     symlinkAt(dir, "tools/real/action.yml", "action.yml");
     const violations = checkRepository(dir);
     assert.deepEqual(located(violations), ["action.yml:symlink-in-action-roots"]);
-    assert.ok(violations[0].message.includes("action.yml") && violations[0].message.includes("symbolic link"), violations[0].message);
+    assert.ok(violations[0].message.includes("action.yml") && violations[0].message.includes("symbolic link") && violations[0].message.includes("which the scan never follows"), violations[0].message);
     assert.deepEqual(listActionFiles(dir), []);
   });
 
@@ -1368,6 +1364,58 @@ describe("checkRepository: the required jobs inside each required workflow", () 
       assert.ok(violations[0].message.includes('"lint"'), violations[0].message);
     });
   }
+
+  describe("matrix name expansion", () => {
+    const matrixJob = (name, matrix) => `jobs:\n  a:\n    name: ${name}\n    strategy:\n      matrix:\n${matrix}    steps: []\n`;
+
+    it("emits nothing for a name holding two different matrix keys (fail closed), so every expansion is reported missing", () => {
+      const text = matrixJob("check (${{ matrix.os }}, ${{ matrix.node }})", "        os: [x]\n        node: [20]\n");
+      // "check (x, x)" and "check (20, 20)" are what a naive expansion of the first key alone would emit.
+      const violations = checkRequiredJobs("w.yml", text, ["check (x, 20)", "check (x, x)", "check (20, 20)"]);
+      assert.deepEqual(rules(violations), ["required-job", "required-job", "required-job"]);
+      assert.ok(violations[0].message.includes('"check (x, 20)"'), violations[0].message);
+    });
+
+    it("expands every occurrence of the SAME key in the name with the same value", () => {
+      const text = matrixJob("${{ matrix.os }}-${{ matrix.os }}", "        os: [a, b]\n");
+      assert.deepEqual(checkRequiredJobs("w.yml", text, ["a-a", "b-b"]), []);
+      const violations = checkRequiredJobs("w.yml", text, ["a-b", "a", "${{ matrix.os }}-${{ matrix.os }}"]);
+      assert.deepEqual(rules(violations), ["required-job", "required-job", "required-job"]);
+    });
+
+    it("expands numeric matrix values (n: [20] gives check (20))", () => {
+      const text = matrixJob("check (${{ matrix.n }})", "        n: [20, 22]\n");
+      assert.deepEqual(checkRequiredJobs("w.yml", text, ["check (20)", "check (22)"]), []);
+      assert.deepEqual(rules(checkRequiredJobs("w.yml", text, ["check (24)"])), ["required-job"]);
+    });
+
+    it("expands boolean matrix values (b: [true, false] gives check (true) and check (false))", () => {
+      const text = matrixJob("check (${{ matrix.b }})", "        b: [true, false]\n");
+      assert.deepEqual(checkRequiredJobs("w.yml", text, ["check (true)", "check (false)"]), []);
+    });
+
+    it("skips a matrix value that is not a scalar (a list or a mapping) and still expands the scalar ones", () => {
+      const text = matrixJob("check (${{ matrix.v }})", "        v: [[1, 2], {a: b}, x]\n");
+      assert.deepEqual(checkRequiredJobs("w.yml", text, ["check (x)"]), []);
+      assert.deepEqual(rules(checkRequiredJobs("w.yml", text, ["check (1,2)", "check ([object Object])"])), ["required-job", "required-job"]);
+    });
+  });
+
+  it("reports a null job in a required workflow as a clean required-job violation (no TypeError)", () => {
+    const violations = checkRequiredJobs("w.yml", "jobs:\n  a:\n", ["lint"]);
+    assert.deepEqual(rules(violations), ["required-job"]);
+    assert.ok(violations[0].message.includes('"lint"'), violations[0].message);
+  });
+
+  it("checkRepository reports a null job in a required workflow without throwing, as one required-job violation and no other", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, ".github/workflows/actionlint.yml", real(".github/workflows/actionlint.yml").replace(/\njobs:[\s\S]*$/, "\njobs:\n  a:\n"));
+    let violations;
+    assert.doesNotThrow(() => {
+      violations = checkRepository(dir);
+    });
+    assert.deepEqual(located(violations), [".github/workflows/actionlint.yml:required-job"]);
+  });
 
   it("reports one violation per missing check, in the order of the requirement list", () => {
     const violations = mutated("ci.yml", (document) => {

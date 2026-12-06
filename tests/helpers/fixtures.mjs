@@ -1,7 +1,7 @@
 // Shared fixtures for the policy tests: a known-good workflow builder, the
 // independently hard-coded expected policy lists, and scratch-repository
 // helpers. Not a test file (it does not match tests/*.test.mjs).
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -125,6 +125,13 @@ export function makeTempDir(label) {
 export function writeRepoFile(root, relPath, content) {
   mkdirSync(path.dirname(path.join(root, relPath)), { recursive: true });
   writeFileSync(path.join(root, relPath), content);
+}
+
+// A symbolic link at <root>/<relPath> pointing at `target` (taken relative to the
+// link's directory, as symlinkSync does); its parent directories are created.
+export function symlinkAt(root, target, relPath) {
+  mkdirSync(path.dirname(path.join(root, relPath)), { recursive: true });
+  symlinkSync(target, path.join(root, relPath));
 }
 
 // A scratch repository holding exactly what checkRepository reads: the real
