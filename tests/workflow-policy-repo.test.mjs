@@ -1403,6 +1403,40 @@ describe("documentation matches the policy", () => {
     assert.equal(Number(stated[1]), EXPECTED_PRIVILEGED_TRIGGERS.length);
   });
 
+  describe("the deny criterion, the by-name caveat and the scan scope are stated alike everywhere", () => {
+    const source = real("scripts/workflow-policy.mjs");
+    const texts = { "README.md": real("README.md"), "CONTRIBUTING.md": real("CONTRIBUTING.md"), "SECURITY.md": real("SECURITY.md"), "scripts/workflow-policy.mjs": source };
+
+    for (const [name, text] of Object.entries({ "README.md": texts["README.md"], "scripts/workflow-policy.mjs": source })) {
+      it(`${name} states the deny criterion as (P) AND (Q), with the not-denied and defensive groups`, () => {
+        for (const token of ["(P)", "(Q)", "pull_request_review_comment", "repository_dispatch", "not exhaustive"]) {
+          assert.ok(text.includes(token), `${name} must include ${JSON.stringify(token)}`);
+        }
+        assert.match(text, /\bAND\b/, `${name} combines P and Q with AND`);
+      });
+    }
+
+    for (const [name, text] of Object.entries(texts)) {
+      it(`${name} has no stale statement about the old criterion or the old CODEOWNERS matcher`, () => {
+        for (const stale of ["each fails one clause", "fails one clause", "two clauses", "restricted matcher", "unevaluable", "Unevaluable", "isUnevaluableGlob", "codeownersPatternMatches", "deliberately restricted"]) {
+          assert.ok(!text.includes(stale), `${name} must not say ${JSON.stringify(stale)}`);
+        }
+      });
+    }
+
+    for (const name of ["README.md", "CONTRIBUTING.md", "scripts/workflow-policy.mjs"]) {
+      it(`${name} says the by-name-only matching is blind to a job-level if: and to continue-on-error`, () => {
+        assert.ok(texts[name].includes("continue-on-error") && /job-level `?if:/.test(texts[name]), name);
+      });
+    }
+
+    it("README scopes 'absent actions/ or .github/ is fine' to the action scan and says a missing .github/workflows still throws", () => {
+      const readme = texts["README.md"];
+      assert.ok(readme.includes("a missing `.github/workflows` directory still throws"), "README must say a missing .github/workflows directory still throws");
+      assert.ok(!readme.includes("and an absent `actions/` or `.github/` is fine"), "the unscoped sentence is gone");
+    });
+  });
+
   it("the ci.yml comment above version-immutability names the release-bot-login rule and the workflow-policy job", () => {
     const comment = parseDocument(real(".github/workflows/ci.yml")).getIn(["jobs", "version-immutability"], true).commentBefore;
     assert.equal(typeof comment, "string", "the version-immutability job carries a comment");

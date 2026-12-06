@@ -74,13 +74,14 @@ export const EXPECTED_GOVERNANCE_FILES = [
 ];
 
 // The triggers that run in the base repository's default-branch context with
-// its secrets and a write-capable token, or whose payload is free text from
-// actors without write access. pull_request_review and
-// pull_request_review_comment (free text, but read-only and secret-free for a
-// fork PR) and repository_dispatch (free text, but write access is needed to
-// send it) are denied defensively. Also the workflow file base names the owner
-// approved for them (none today; growing it is a reviewed, owner-approved
-// change, like the gitleaks baseline).
+// its secrets and a write-capable token (P) AND can be caused by, or carry free
+// text from, an outside actor who is not a repository collaborator (Q).
+// pull_request_review and pull_request_review_comment (P for same-repository
+// runs, Q for fork reviewers, whose runs have no secrets) and
+// repository_dispatch (P holds; Q fails because sending needs write access, but
+// client_payload is free text) are denied defensively. Also the workflow file
+// base names the owner approved for them (none today; growing it is a reviewed,
+// owner-approved change, like the gitleaks baseline).
 export const EXPECTED_PRIVILEGED_TRIGGERS = [
   "pull_request_target",
   "workflow_run",

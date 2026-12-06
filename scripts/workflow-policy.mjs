@@ -60,7 +60,8 @@ import { parse, parseDocument } from "yaml";
 // workflow caller (`uses:`), a matrix job whose name has no matrix reference or
 // that has no name at all, or a matrix-named job whose matrix has an `exclude`
 // emits nothing (fail closed). Matching is by name only: a job-level `if:` that
-// skips a required job is reviewed by hand.
+// skips a required job, or `continue-on-error` on it (it can fail without
+// failing the check), is reviewed by hand.
 export const REQUIRED_WORKFLOW_CHECKS = {
   "ci.yml": ["pr-title", "lint", "test", "license-check", "workflow-policy", "version-immutability"],
   "actionlint.yml": ["actionlint"],
@@ -137,29 +138,30 @@ export const CODEOWNERS_SIMULATED_PATHS = [
 export const RELEASE_BOT_LOGIN_VARIABLE = "RELEASE_BOT_LOGIN";
 export const RELEASE_BOT_LOGIN_PATTERN = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\[bot\]$/;
 
-// Triggers denied by default. Selection criterion, two clauses: (1) the event
-// runs in the base repository's default-branch context with its secrets and a
-// write-capable token, or (2) its payload is free text from actors without
-// write access (a fork contributor, an issue or comment author, a wiki editor,
-// any GitHub user for fork and watch). Three are denied DEFENSIVELY because
-// each fails one clause:
-//   - pull_request_review and pull_request_review_comment meet the free-text
-//     clause (a fork reviewer writes the text) but, for a fork PR, run with a
-//     read-only token and no secrets, like pull_request. They are denied
-//     because a same-repository run does have secrets.
-//   - repository_dispatch needs write access to send, so it does not meet the
-//     outside-actor clause; it is denied only because its client_payload is
-//     free text.
+// Triggers denied by default. Selection criterion: an event is denied when
+//   (P) it runs in the base repository's default-branch context, with its
+//       secrets and a write-capable token, AND
+//   (Q) it can be caused by, or carries free text from, an OUTSIDE actor:
+//       anyone who is not a repository collaborator (a fork contributor, an
+//       issue or comment author, any GitHub user, a wiki editor).
+// P and Q both hold for pull_request_target, workflow_run, issue_comment,
+// issues, discussion, discussion_comment, gollum, fork and watch.
+// Denied DEFENSIVELY (P and Q hold only for different runs of the same event,
+// or Q only through payload text):
+//   - pull_request_review and pull_request_review_comment: P holds for
+//     same-repository runs, Q for fork reviewers, whose runs have no secrets
+//     (a read-only token, like pull_request).
+//   - repository_dispatch: P holds; Q fails because sending it needs write
+//     access, but its client_payload is free text.
 // A workflow using one is denied unless its file base name is in the allowlist
 // below.
 // Deliberately NOT denied (the list is not exhaustive; others, such as public,
-// deployment and project, are not denied either): pull_request (fork-safe: no
-// secrets, read-only token); push, create, delete, release, workflow_dispatch,
-// workflow_call, schedule and merge_group (they need write access or are not
-// externally triggerable); label and milestone (the triage role is required to
-// trigger them, they are not outside actors); check_run, check_suite, status,
-// deployment_status and registry_package (produced by apps and CI, not by
-// outside actors).
+// deployment and project, are not denied either):
+//   - P fails: pull_request (fork-safe: no secrets, read-only token).
+//   - Q fails (a collaborator or an app is needed): push, create, delete,
+//     release, workflow_dispatch, workflow_call, schedule, merge_group, label
+//     and milestone (the triage role is required), check_run, check_suite,
+//     status, deployment_status and registry_package.
 export const PRIVILEGED_TRIGGERS = [
   "pull_request_target",
   "workflow_run",
@@ -590,7 +592,7 @@ function checkOnMergeKey(file, doc) {
 function checkPrivilegedTriggers(file, doc, privilegedAllowlist) {
   if (privilegedAllowlist.includes(path.basename(file))) return [];
   return privilegedTriggersIn(file, doc.on).map((trigger) =>
-    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which can run in the base repository's default-branch context with its secrets and a write-capable token, or carries free text from actors without write access; use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
+    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which runs in the base repository's default-branch context with its secrets and a write-capable token and can be caused by, or carries free text from, an outside actor (not a repository collaborator); use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
   );
 }
 
@@ -671,7 +673,8 @@ function workflowDocument(file, doc) {
 //     remain is not resolved here, so the expansion could name a check that is
 //     never run.
 // Matching is by name only. A job-level `if:` can still skip a job that emits a
-// required name; that is reviewed by hand, not machine-checked.
+// required name, and `continue-on-error` can let it fail without failing the
+// check; both are reviewed by hand, not machine-checked.
 function emittedCheckNames(jobId, job) {
   if (job.uses !== undefined) return [];
   const matrix = job.strategy?.matrix;
