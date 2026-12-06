@@ -729,28 +729,52 @@ function normalizeOwnedPath(pattern) {
   return pattern.replace(/^\//, "").replace(/(?:\/\*\*|\/)$/, "");
 }
 
-// The restricted matcher used for last-match-wins: `*` matches everything;
-// any other pattern matches a target equal to its normalized form or below it
-// as a directory. Other glob forms (`*.mjs`, `**/x`, `dir/*`) are NOT evaluated.
+// The spellings of "every path": they match every target.
+const CODEOWNERS_CATCH_ALL = ["*", "**", "/*", "/**"];
+// A glob character the matcher below cannot evaluate, left in a normalized pattern.
+const UNEVALUABLE_GLOB = /[*?[]/;
+
+// The restricted matcher used for last-match-wins: a catch-all spelling matches
+// everything; any other pattern matches a target equal to its normalized form,
+// below it as a directory, or ABOVE it (the pattern names a path below the
+// target, such as `/.github/workflows/` for `.github`, so it can strip the
+// owner of part of the target). Other glob forms are not evaluated, see
+// isUnevaluableGlob.
 function codeownersPatternMatches(pattern, target) {
-  if (pattern === "*") return true;
+  if (CODEOWNERS_CATCH_ALL.includes(pattern)) return true;
   const base = normalizeOwnedPath(pattern);
-  return base === target || target.startsWith(`${base}/`);
+  return base === target || target.startsWith(`${base}/`) || base.startsWith(`${target}/`);
+}
+
+// A pattern the matcher cannot evaluate: a `*` inside a name or a trailing
+// `/*`, a `?`, a `[`, a `**` in the middle (`*.mjs`, `/scripts/*`, `**/x`).
+function isUnevaluableGlob(pattern) {
+  return !CODEOWNERS_CATCH_ALL.includes(pattern) && UNEVALUABLE_GLOB.test(normalizeOwnedPath(pattern));
 }
 
 // CODEOWNERS is last-match-wins. For every critical directory and file: an
-// explicit owned line in an accepted form must exist, and the LAST rule that
-// matches the target (restricted matcher above) must carry a valid owner, so a
-// later ownerless line (a `*`, a `/scripts/`, ...) cannot strip its ownership.
+// explicit owned line in an accepted form (the pin) must exist; the LAST rule
+// that matches the target (restricted matcher above) must carry a valid owner,
+// so a later ownerless line (a `*`, a `/scripts/`, a `/.github/workflows/`, ...)
+// cannot strip its ownership; and no ownerless rule after the LAST pin may be a
+// glob the matcher cannot evaluate, because it might match the target. Owned
+// glob lines are fine: owners are not compared, only their presence.
 function checkCriticalOwnership(file, rules, target, isExplicitForm) {
-  if (!rules.some(({ pattern, owned }) => owned && isExplicitForm(pattern))) {
+  const pin = rules.findLastIndex(({ pattern, owned }) => owned && isExplicitForm(pattern));
+  if (pin === -1) {
     return [violation(file, "codeowners-critical-path", `CODEOWNERS must own "${target}" with an explicit line`)];
   }
+  const violations = [];
   const effective = rules.findLast(({ pattern }) => codeownersPatternMatches(pattern, target));
-  if (effective.owned) return [];
-  return [
-    violation(file, "codeowners-critical-path", `a later CODEOWNERS line "${effective.pattern}" overrides ownership of "${target}" and has no valid owner (CODEOWNERS is last-match-wins); give it an owner or move it above the explicit line`),
-  ];
+  if (!effective.owned) {
+    violations.push(violation(file, "codeowners-critical-path", `a later CODEOWNERS line "${effective.pattern}" overrides ownership of "${target}" and has no valid owner (CODEOWNERS is last-match-wins); give it an owner or move it above the explicit line`));
+  }
+  for (const { pattern, owned } of rules.slice(pin + 1)) {
+    if (!owned && isUnevaluableGlob(pattern)) {
+      violations.push(violation(file, "codeowners-critical-path", `CODEOWNERS line "${pattern}" comes after the explicit line for "${target}" and is an unevaluable ownerless pattern (a glob this policy cannot match): after the pin it may strip its owner (CODEOWNERS is last-match-wins); give it an owner or move it above the explicit line`));
+    }
+  }
+  return violations;
 }
 
 // CODEOWNERS must own `*` and name the critical directories and files
@@ -758,13 +782,14 @@ function checkCriticalOwnership(file, rules, target, isExplicitForm) {
 export function checkCodeowners(text, file = ".github/CODEOWNERS") {
   const rules = text
     .split(/\r?\n/)
-    // A comment line yields a pattern starting with "#", which can never be "*" or
-    // a critical path, so it needs no special case. A trailing comment is cut so
-    // its words are never read as owners; a stray line break inside it keeps the
-    // whole line (and so fails closed) because "." does not cross it.
+    // A trailing comment is cut so its words are never read as owners; a stray
+    // line break inside it keeps the whole line (and so fails closed) because
+    // "." does not cross it.
     .map((line) => line.replace(/\s+#.*$/, "").trim())
     .map((line) => line.split(/\s+/))
-    .map(([pattern, ...owners]) => ({ pattern, owned: owners.length > 0 && owners.every((owner) => CODEOWNER.test(owner)) }));
+    .map(([pattern, ...owners]) => ({ pattern, owned: owners.length > 0 && owners.every((owner) => CODEOWNER.test(owner)) }))
+    // A blank line and a comment line (its pattern starts with "#") are no rule.
+    .filter(({ pattern }) => pattern !== "" && !pattern.startsWith("#"));
   const violations = [];
   if (!rules.some(({ pattern, owned }) => pattern === "*" && owned)) {
     violations.push(violation(file, "codeowners-default", 'CODEOWNERS must contain a "*" rule with at least one owner'));
