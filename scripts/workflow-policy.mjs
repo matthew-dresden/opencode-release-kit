@@ -16,15 +16,20 @@
 // whose value is not a mapping or a list of mappings. The error names the file.
 //
 // Scope: every .yml/.yaml file directly in .github/workflows (extension in any
-// case) and every action file (named action.yml or action.yaml, in any case:
-// the one directly in the repository root, and any anywhere under actions/ or
-// .github/, so .github/actions/** and anything below a subdirectory of
-// .github/workflows/ too; a file directly in .github/workflows/ is a workflow,
-// whatever its name) gets the step rules (pins, shell, injection, checkout
-// credentials, curl hardening); workflows additionally get the job-level rules
-// (permissions, runners, secrets, privileged triggers, merge keys in `on`).
-// Only composite actions may live there: an action whose `runs.using` is not
-// `composite` (compared in any case) is a violation (rule
+// case) is a workflow, whatever its name, and every action file (named
+// action.yml or action.yaml, in any case: the one directly in the repository
+// root, and any anywhere under actions/ or .github/, so .github/actions/** and
+// anything below a subdirectory of .github/workflows/ too) gets the step rules
+// (pins, shell, injection, checkout credentials, curl hardening); workflows
+// additionally get the job-level rules (permissions, runners, secrets,
+// privileged triggers, merge keys in `on`). A workflow with a top-level `runs`
+// key is a violation (rule runs-in-workflow: a workflow is not an action), and
+// one named like an action file directly in .github/workflows (a hybrid, because
+// `uses: ./.github/workflows` would run it as an action) is scanned as a
+// workflow AND, when it has that `runs` key, through the action rules too
+// (reported under its .github/workflows/<name> path); without a `runs` key it is
+// a plain workflow. Only composite actions may live there: an action whose
+// `runs.using` is not `composite` (compared in any case) is a violation (rule
 // non-composite-local-action) because node and docker action code is not
 // scanned, and a missing or non-string `runs.using` throws. The two roots
 // (ACTION_SEARCH_ROOTS) are searched with no directory skipped (a composite
@@ -34,8 +39,13 @@
 // `uses: ./...` (step or job, workflow or composite action) must resolve to a
 // path inside one of the roots (rule local-action-outside-scan) and must not
 // contain a backslash (a Windows path separator that could hide a path outside
-// them), because nothing outside them is scanned. The required workflow files must also emit the status
-// checks the branch ruleset requires (REQUIRED_WORKFLOW_CHECKS), and
+// them), because nothing outside them is scanned; one that resolves exactly to
+// .github/workflows (`./.github/workflows`, with or without a trailing slash or
+// dot) is rule local-action-in-workflows, while `./.github/workflows/<name>.yml`
+// reusable-workflow references stay allowed. The required workflow files must
+// also emit the status checks the branch ruleset requires
+// (REQUIRED_WORKFLOW_CHECKS), checkCodeowners simulates GitHub's CODEOWNERS
+// matching over the critical paths (see the CODEOWNERS section), and
 // checkRepository can validate the RELEASE_BOT_LOGIN repository variable
 // (checkReleaseBotLogin).
 import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
@@ -189,8 +199,13 @@ export const ACTION_SEARCH_ROOTS = ["actions", ".github"];
 export const ACTION_FILE_NAMES = ["action.yml", "action.yaml"];
 // `runs.using` of the only kind of action the policy reads (compared in any case).
 const COMPOSITE_USING = "composite";
-// Relative to the repository root. Files directly in it are workflows even when
-// named action.yml; only deeper ones can be composite actions.
+// The top-level key an action file carries (its `runs` block).
+const ACTION_RUNS_KEY = "runs";
+// Relative to the repository root. Every .yml/.yaml file directly in it is a
+// workflow, whatever its name. One named like an action file (ACTION_FILE_NAMES)
+// is ALSO an action when it has a top-level `runs` key, because
+// `uses: ./.github/workflows` would run it as one: the action rules then apply
+// to it too (a hybrid, see checkRepository). Deeper files are only actions.
 const WORKFLOWS_DIRECTORY = ".github/workflows";
 const LOCAL_ACTION_PREFIX = "./";
 const WORKFLOW_FILE = /\.ya?ml$/i;
@@ -371,6 +386,10 @@ function workflowEntries(doc) {
   return entries;
 }
 
+// The repository-relative path a local `uses: ./...` reference resolves to (as
+// a POSIX path, no leading `./`, no trailing slash).
+const resolveLocalReference = (value) => path.posix.normalize(value.slice(LOCAL_ACTION_PREFIX.length)).replace(/\/+$/, "");
+
 // Whether a normalized repository-relative path (no leading `./`) is one of the
 // action search roots or below one.
 function isInActionRoots(relPath) {
@@ -385,7 +404,9 @@ function checkPins(file, document, entries) {
     if (value.startsWith(LOCAL_ACTION_PREFIX)) {
       if (value.includes("\\")) {
         violations.push(violation(file, "local-action-outside-scan", `${label} uses the local reference "${value}", which contains a backslash (a Windows path separator): local references are resolved as POSIX paths, so a backslash can hide a path outside the scanned action roots; use forward slashes`));
-      } else if (!isInActionRoots(path.posix.normalize(value.slice(LOCAL_ACTION_PREFIX.length)))) {
+      } else if (resolveLocalReference(value) === WORKFLOWS_DIRECTORY) {
+        violations.push(violation(file, "local-action-in-workflows", `${label} uses the local reference "${value}", which resolves to the workflows directory (${WORKFLOWS_DIRECTORY}): that runs ${WORKFLOWS_DIRECTORY}/${ACTION_FILE_NAMES[0]} as an action, which is not allowed; reference a reusable workflow by its file (./${WORKFLOWS_DIRECTORY}/<name>.yml)`));
+      } else if (!isInActionRoots(resolveLocalReference(value))) {
         violations.push(violation(file, "local-action-outside-scan", `${label} uses the local reference "${value}", which resolves outside the scanned action roots: only ${ACTION_SEARCH_ROOTS.map((root) => `${root}/`).join(" and ")} are scanned, so a local action or reusable workflow must live there`));
       }
       continue;
@@ -618,6 +639,15 @@ function checkActionlintTriggers(file, doc) {
   return violations;
 }
 
+// A workflow is not an action: a top-level `runs` key belongs to action.yml. In
+// a file named like an action file directly in .github/workflows it would make
+// the same file a valid action (a hybrid, see checkRepository), so any workflow
+// with one is reported.
+function checkRunsKey(file, doc) {
+  if (!Object.hasOwn(doc, ACTION_RUNS_KEY)) return [];
+  return [violation(file, "runs-in-workflow", `workflow ${file} has a top-level "${ACTION_RUNS_KEY}" key, which belongs to an action file (${ACTION_FILE_NAMES.join(" or ")}); a workflow is not an action, remove it`)];
+}
+
 function workflowDocument(file, doc) {
   if (!isMapping(doc) || !isMapping(doc.jobs)) {
     throw new Error(`${file}: workflow has no jobs mapping`);
@@ -698,6 +728,7 @@ export function checkWorkflow(file, text, { privilegedAllowlist = PRIVILEGED_TRI
     ...checkContainerImages(file, doc),
     ...checkSecretsInherit(file, doc),
     ...checkOnMergeKey(file, doc),
+    ...checkRunsKey(file, doc),
     ...checkPrivilegedTriggers(file, doc, privilegedAllowlist),
     ...checkPrivilegedTriggerCheckout(file, doc, entries.filter((entry) => !entry.isJob)),
     ...checkActionlintTriggers(file, doc),
@@ -1054,11 +1085,23 @@ function scanActionRoots(root) {
 // action.yml or action.yaml in any case (ACTION_FILE_NAMES): the one directly in
 // <root> itself, and those found recursively under each of ACTION_SEARCH_ROOTS
 // (<root>/actions and <root>/.github), with no directory skipped. A file
-// directly in .github/workflows is a workflow, not an action, so it is omitted
-// (one nested deeper still counts). A symbolic link is never listed (see
-// scanActionRoots).
+// directly in .github/workflows is a workflow first, so it is omitted here (one
+// nested deeper still counts); checkRepository scans such a file through the
+// action rules too when it is a hybrid (see isHybridActionFile). A symbolic link
+// is never listed (see scanActionRoots).
 export function listActionFiles(root) {
   return scanActionRoots(root).actions;
+}
+
+// Whether a workflow file (directly in .github/workflows) is also an action: it
+// is named like an action file and has a top-level `runs` key. Such a file is a
+// workflow (checkWorkflow reports the key as runs-in-workflow) and, because
+// `uses: ./.github/workflows` would run it as an action, it also gets the action
+// rules. Without a `runs` key it stays a plain workflow.
+function isHybridActionFile(name, text) {
+  if (!isActionFileName(name)) return false;
+  const doc = parseYaml(name, text);
+  return isMapping(doc) && Object.hasOwn(doc, ACTION_RUNS_KEY);
 }
 
 function readIfPresent(root, relPath) {
@@ -1091,6 +1134,9 @@ export function checkRepository(root, { releaseBotLogin } = {}) {
   for (const name of workflows) {
     const text = readFileSync(path.join(root, ".github", "workflows", name), "utf8");
     violations.push(...checkWorkflow(name, text));
+    if (isHybridActionFile(name, text)) {
+      violations.push(...checkAction(`${WORKFLOWS_DIRECTORY}/${name}`, text));
+    }
     if (Object.hasOwn(REQUIRED_WORKFLOW_CHECKS, name)) {
       violations.push(...checkRequiredJobs(`.github/workflows/${name}`, text, REQUIRED_WORKFLOW_CHECKS[name]));
     }

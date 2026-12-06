@@ -30,6 +30,10 @@ const rulesOf = (text, file = "fixture.yml") => checkWorkflow(file, text).map((v
 // The owner-approved allowlist a fixture named fixture.yml would need for the privileged triggers.
 const APPROVED = { privilegedAllowlist: ["fixture.yml"] };
 
+// A local `uses:` as a step of a known-good workflow, and as a whole job.
+const asStep = (uses) => workflow({ checkoutUses: JSON.stringify(uses), checkoutWith: "" });
+const asJob = (uses) => workflow().replace("jobs:", `jobs:\n  call:\n    permissions:\n      contents: read\n    uses: ${JSON.stringify(uses)}`);
+
 function assertViolation(violations, rule, detail) {
   const hit = violations.find((v) => v.rule === rule);
   assert.ok(hit, `expected ${rule}, got ${JSON.stringify(violations)}`);
@@ -285,8 +289,6 @@ describe("missing-version-comment", () => {
 describe("local-action-outside-scan", () => {
   const OUTSIDE = ["./", "./.", "./tools/x", "./ci/foo", "./actions/../tools/x", "./.github/../tools/x", "./../x", "./actionsx/y", "./.github-extra/x", "./Actions/x"];
   const INSIDE = ["./actions", "./actions/x", "./actions/a/../b", "./actions//x", "./.github/actions/x", "./.github/workflows/x.yml", "./.github"];
-  const asStep = (uses) => workflow({ checkoutUses: JSON.stringify(uses), checkoutWith: "" });
-  const asJob = (uses) => workflow().replace("jobs:", `jobs:\n  call:\n    permissions:\n      contents: read\n    uses: ${JSON.stringify(uses)}`);
 
   for (const uses of OUTSIDE) {
     it(`flags the local reference ${JSON.stringify(uses)} (a step, a job and a composite action step)`, () => {
@@ -327,6 +329,62 @@ describe("local-action-outside-scan", () => {
       assert.deepEqual(checkAction("actions/x/action.yml", compositeAction(`- uses: ${JSON.stringify(uses)}`)), []);
     });
   }
+});
+
+describe("local-action-in-workflows: a local reference that resolves to the workflows directory", () => {
+  const IN_WORKFLOWS = ["./.github/workflows", "./.github/workflows/", "./.github/workflows/.", "./.github/workflows//", "./.github/workflows/sub/..", "./actions/../.github/workflows", "./.github/workflows/./"];
+  const REUSABLE_WORKFLOWS = ["./.github/workflows/x.yml", "./.github/workflows/sub/x.yml", "./.github/workflows/ci.yml", "./.github/workflows/action.yml"];
+
+  for (const uses of IN_WORKFLOWS) {
+    it(`flags ${JSON.stringify(uses)} (a step, a job and a composite action step), saying it runs .github/workflows/action.yml and is not allowed`, () => {
+      for (const text of [asStep(uses), asJob(uses)]) {
+        const violations = checkWorkflow("fixture.yml", text);
+        assert.deepEqual(violations.map((v) => v.rule), ["local-action-in-workflows"], text);
+        assertViolation(violations, "local-action-in-workflows", `"${uses}"`);
+        assertViolation(violations, "local-action-in-workflows", "resolves to the workflows directory");
+        assertViolation(violations, "local-action-in-workflows", "runs .github/workflows/action.yml");
+        assertViolation(violations, "local-action-in-workflows", "not allowed");
+      }
+      const action = checkAction("actions/x/action.yml", compositeAction(`- uses: ${JSON.stringify(uses)}`));
+      assert.deepEqual(action.map((v) => v.rule), ["local-action-in-workflows"]);
+      assert.equal(action[0].file, "actions/x/action.yml");
+    });
+  }
+
+  for (const uses of REUSABLE_WORKFLOWS) {
+    it(`still accepts the reusable-workflow reference ${JSON.stringify(uses)}`, () => {
+      assert.deepEqual(rulesOf(asStep(uses)), []);
+      assert.deepEqual(rulesOf(asJob(uses)), []);
+    });
+  }
+});
+
+describe("runs-in-workflow: a workflow is not an action", () => {
+  const withRuns = (runs) => `${workflow()}${runs}`;
+
+  for (const [name, runs] of [
+    ["a composite runs block", "runs:\n  using: composite\n  steps: []\n"],
+    ["a node runs block", "runs:\n  using: node20\n  main: index.js\n"],
+    ["a null runs key", "runs:\n"],
+    ["a scalar runs key", "runs: 5\n"],
+  ]) {
+    it(`reports ${name} at the top level of a workflow, saying a workflow is not an action`, () => {
+      const violations = checkWorkflow("fixture.yml", withRuns(runs));
+      assert.deepEqual(violations.map((v) => v.rule), ["runs-in-workflow"]);
+      assertViolation(violations, "runs-in-workflow", '"runs"');
+      assertViolation(violations, "runs-in-workflow", "a workflow is not an action");
+      assert.equal(violations[0].file, "fixture.yml");
+    });
+  }
+
+  it("does not report a runs key that is not at the top level (a job or step field named runs)", () => {
+    assert.deepEqual(rulesOf(workflow({ jobExtra: "env:\n      runs: x" })), []);
+    assert.deepEqual(rulesOf(workflow({ steps: "- name: runs\n        shell: bash\n        run: echo runs" })), []);
+  });
+
+  it("does not report a workflow without a runs key", () => {
+    assert.deepEqual(rulesOf(workflow()), []);
+  });
 });
 
 describe("missing-shell", () => {

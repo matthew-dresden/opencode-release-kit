@@ -23,9 +23,9 @@ This repository holds shared release and merge-gate automation that other reposi
 
 The complete list, with the exact behavior, is in the README section "What the workflow policy enforces". In short.
 
-Workflows **and** composite actions get the step rules. A workflow is any `.yml`/`.yaml` file in `.github/workflows/`; an action is any file named `action.yml` or `action.yaml` directly in the repository root or anywhere under `actions/` or `.github/` (for example `.github/actions/<name>/action.yml`; a file directly in `.github/workflows/` is a workflow even when it is named `action.yml`). Only composite actions are accepted there: a node or docker action (`runs.using` other than `composite`, any case) is rule `non-composite-local-action`, because its code is not scanned. Both extensions and the action file name match in any case (`CI.YML`, `ACTION.YML`); the policy does not case-fold directory names:
+Workflows **and** composite actions get the step rules. A workflow is any `.yml`/`.yaml` file in `.github/workflows/`; an action is any file named `action.yml` or `action.yaml` directly in the repository root or anywhere under `actions/` or `.github/` (for example `.github/actions/<name>/action.yml`; a file directly in `.github/workflows/` is always a workflow, and when it is named `action.yml`/`action.yaml` and has a top-level `runs` key it is also scanned through the action rules, because `uses: ./.github/workflows` would run it as an action). Only composite actions are accepted there: a node or docker action (`runs.using` other than `composite`, any case) is rule `non-composite-local-action`, because its code is not scanned. Both extensions and the action file name match in any case (`CI.YML`, `ACTION.YML`); the policy does not case-fold directory names:
 
-- every `uses:` pinned to a full 40-hex commit SHA with a trailing `# vX.Y.Z` comment on the same line (resolve a tag with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` and dereference annotated tags); a local `uses: ./...` needs no pin but must resolve to a path inside `actions/` or `.github/` (the only directories scanned; `./tools/x` or `./actions/../tools/x` is rule `local-action-outside-scan`, and so is any local reference with a backslash such as `./actions\x`),
+- every `uses:` pinned to a full 40-hex commit SHA with a trailing `# vX.Y.Z` comment on the same line (resolve a tag with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` and dereference annotated tags); a local `uses: ./...` needs no pin but must resolve to a path inside `actions/` or `.github/` (the only directories scanned; `./tools/x` or `./actions/../tools/x` is rule `local-action-outside-scan`, and so is any local reference with a backslash such as `./actions\x`; `uses: ./.github/workflows` itself is rule `local-action-in-workflows`, while `./.github/workflows/x.yml` reusable-workflow references are fine),
 - `shell: bash` on every `run:` step,
 - no `${{ github.event.* }}`, `github.head_ref`, `github.ref_name`, `github.ref`, `github.actor`, `inputs.*`, `env.*`, `steps.*.outputs.*`, `needs.*.outputs.*` or bare `github` expression inside a `run:` script or `with.script`; pass the value through the step's own `env:` and read it as `"$VAR"` (`matrix.*` and `steps.*.outcome` / `needs.*.result` are fine),
 - `persist-credentials: false` on every `actions/checkout`,
@@ -33,6 +33,7 @@ Workflows **and** composite actions get the step rules. A workflow is any `.yml`
 
 Workflows **only** get the job rules:
 
+- no top-level `runs` key (rule `runs-in-workflow`: a workflow is not an action),
 - permissions declared; no write scope at the workflow top level; no `write-all`,
 - GitHub-hosted runner labels only (a `${{ matrix.x }}` runner is resolved against the literal matrix values); no `secrets: inherit`,
 - container and service images pinned by `@sha256:` digest,

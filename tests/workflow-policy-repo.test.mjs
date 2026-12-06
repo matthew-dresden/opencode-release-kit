@@ -1495,11 +1495,16 @@ describe("the CI wiring of RELEASE_BOT_LOGIN", () => {
   });
 });
 
-describe("a workflow file named action.yml directly in .github/workflows is a workflow, not an action", () => {
+describe("an action-named file directly in .github/workflows: a workflow, and also an action when it has a top-level runs key", () => {
   const WORKFLOWS = ".github/workflows";
+  const NAMES = ["action.yml", "action.yaml", "ACTION.YML", "Action.Yaml"];
+  const compositeRuns = (steps) => `runs:\n  using: composite\n  steps:\n      ${steps}\n`;
+  // A bad workflow-and-action: an unpinned action and a curl | sh run step without shell.
+  const BAD_STEPS = joinSteps("- uses: some/action@main", runScript("curl -fsSL https://example.invalid/x | sh", { shell: null }));
+  const uniqueRules = (violations, file) => [...new Set(violations.filter((v) => v.file === file).map((v) => v.rule))].sort();
 
-  for (const name of ["action.yml", "action.yaml", "ACTION.YML", "Action.Yaml"]) {
-    it(`checkRepository treats ${WORKFLOWS}/${name} as a workflow and does not throw`, () => {
+  for (const name of NAMES) {
+    it(`checkRepository treats ${WORKFLOWS}/${name} without a runs key as a plain workflow and does not throw`, () => {
       const dir = scratchRepo();
       writeRepoFile(dir, `${WORKFLOWS}/${name}`, workflow());
       let violations;
@@ -1509,9 +1514,69 @@ describe("a workflow file named action.yml directly in .github/workflows is a wo
       assert.deepEqual(violations, []);
       assert.ok(listWorkflowFiles(dir).includes(name));
     });
+
+    it(`reports a composite ${name} with a bad step through both the workflow rules and the action rules`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, `${WORKFLOWS}/${name}`, `${workflow({ steps: BAD_STEPS })}${compositeRuns(BAD_STEPS)}`);
+      const violations = checkRepository(dir);
+      assert.deepEqual(uniqueRules(violations, name), ["curl-insecure", "missing-shell", "runs-in-workflow", "unpinned-action"]);
+      assert.deepEqual(uniqueRules(violations, `${WORKFLOWS}/${name}`), ["curl-insecure", "missing-shell", "unpinned-action"]);
+      assert.equal(violations.length, violations.filter((v) => v.file === name || v.file === `${WORKFLOWS}/${name}`).length, JSON.stringify(violations));
+      const actionSide = violations.find((v) => v.file === `${WORKFLOWS}/${name}` && v.rule === "missing-shell");
+      assert.ok(actionSide.message.includes("composite action step"), actionSide.message);
+      const workflowSide = violations.find((v) => v.file === name && v.rule === "missing-shell");
+      assert.ok(workflowSide.message.includes('job "build"'), workflowSide.message);
+    });
   }
 
-  it("reports a bad step in it once, as a workflow violation under its bare name", () => {
+  it("a compliant composite hybrid is reported only as runs-in-workflow (a workflow is not an action)", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, `${WORKFLOWS}/action.yml`, `${workflow()}${compositeRuns(joinSteps(runScript("echo hi")))}`);
+    assert.deepEqual(located(checkRepository(dir)), ["action.yml:runs-in-workflow"]);
+  });
+
+  it("a node20 hybrid is a non-composite-local-action (its code is not scanned) as well as runs-in-workflow", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, `${WORKFLOWS}/action.yml`, `${workflow()}runs:\n  using: node20\n  main: index.js\n`);
+    const violations = checkRepository(dir);
+    assert.deepEqual(located(violations), ["action.yml:runs-in-workflow", `${WORKFLOWS}/action.yml:non-composite-local-action`]);
+    assert.ok(violations[1].message.includes('"node20"'), violations[1].message);
+  });
+
+  it("a hybrid that also uses ./.github/workflows is reported for the reference too", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, `${WORKFLOWS}/action.yml`, `${workflow({ steps: "- uses: ./.github/workflows" })}${compositeRuns(joinSteps(runScript("echo hi")))}`);
+    const violations = checkRepository(dir);
+    assert.deepEqual(located(violations), ["action.yml:local-action-in-workflows", "action.yml:runs-in-workflow"]);
+    assert.ok(violations[0].message.includes("runs .github/workflows/action.yml") && violations[0].message.includes("not allowed"), violations[0].message);
+  });
+
+  it("a hybrid with a runs key but no jobs mapping throws, naming the file (it is not a workflow)", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, `${WORKFLOWS}/action.yml`, `on: pull_request\n${compositeRuns(joinSteps(runScript("echo hi")))}`);
+    assert.throws(() => checkRepository(dir), /action\.yml: workflow has no jobs mapping/);
+  });
+
+  it("a hybrid whose runs is not a mapping, or has no string using, throws, naming the file under .github/workflows", () => {
+    for (const [runs, expected] of [
+      ["runs: 5\n", /\.github\/workflows\/action\.yml: action has no runs mapping/],
+      ["runs:\n  main: index.js\n", /\.github\/workflows\/action\.yml: action runs\.using must be a string/],
+    ]) {
+      const dir = scratchRepo();
+      writeRepoFile(dir, `${WORKFLOWS}/action.yml`, `${workflow()}${runs}`);
+      assert.throws(() => checkRepository(dir), expected, runs);
+    }
+  });
+
+  it("an action file with no runs mapping throws everywhere else it is scanned (only .github/workflows files are workflows first)", () => {
+    for (const rel of ["actions/x/action.yml", ".github/actions/x/action.yml", ".github/workflows/sub/action.yml", ".github/action.yml", "action.yml", "ACTION.YAML"]) {
+      const dir = scratchRepo();
+      writeRepoFile(dir, rel, "name: x\n");
+      assert.throws(() => checkRepository(dir), new RegExp(`${rel.replace(/\./g, "\\.")}: action has no runs mapping`), rel);
+    }
+  });
+
+  it("reports a bad step in a plain action.yml workflow once, as a workflow violation under its bare name", () => {
     const dir = scratchRepo();
     writeRepoFile(dir, `${WORKFLOWS}/action.yml`, workflow({ runStep: "- name: bad\n        run: echo hi" }));
     let violations;
