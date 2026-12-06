@@ -139,18 +139,21 @@ export const RELEASE_BOT_LOGIN_VARIABLE = "RELEASE_BOT_LOGIN";
 export const RELEASE_BOT_LOGIN_PATTERN = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\[bot\]$/;
 
 // Triggers denied by default. Selection criterion: an event is denied when
-//   (P) it runs in the base repository's default-branch context, with its
-//       secrets and a write-capable token, AND
+//   (P) it runs in the base repository's context, with its secrets and a
+//       write-capable token (for most denied events that is the default
+//       branch; for pull_request_target it is the pull request's base branch,
+//       not strictly the default branch), AND
 //   (Q) it can be caused by, or carries free text from, an OUTSIDE actor:
 //       anyone who is not a repository collaborator (a fork contributor, an
 //       issue or comment author, any GitHub user, a wiki editor).
 // P and Q both hold for pull_request_target, workflow_run, issue_comment,
 // issues, discussion, discussion_comment, gollum, fork and watch.
-// Denied DEFENSIVELY (P and Q hold only for different runs of the same event,
-// or Q only through payload text):
-//   - pull_request_review and pull_request_review_comment: P holds for
-//     same-repository runs, Q for fork reviewers, whose runs have no secrets
-//     (a read-only token, like pull_request).
+// Denied DEFENSIVELY: denied although the criterion is not strictly met as
+// defined (review events: P not met as defined; repository_dispatch: Q not met):
+//   - pull_request_review and pull_request_review_comment: same-repository runs
+//     get secrets and a write-capable token, but they run on the pull request
+//     merge ref (refs/pull/<n>/merge), the same context as pull_request, so P
+//     is not met as defined; any GitHub user can author the review text.
 //   - repository_dispatch: P holds; Q fails because sending it needs write
 //     access, but its client_payload is free text.
 // A workflow using one is denied unless its file base name is in the allowlist
@@ -158,10 +161,12 @@ export const RELEASE_BOT_LOGIN_PATTERN = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\[bot\]
 // Deliberately NOT denied (the list is not exhaustive; others, such as public,
 // deployment and project, are not denied either):
 //   - P fails: pull_request (fork-safe: no secrets, read-only token).
-//   - Q fails (a collaborator or an app is needed): push, create, delete,
-//     release, workflow_dispatch, workflow_call, schedule, merge_group, label
-//     and milestone (the triage role is required), check_run, check_suite,
-//     status, deployment_status and registry_package.
+//   - Q fails (no outside actor can cause the event or supply its text):
+//     events that need a collaborator or an app (push, create, delete,
+//     release, workflow_dispatch, label and milestone (the triage role is
+//     required), check_run, check_suite, status, deployment_status and
+//     registry_package) and events no outside actor can cause (schedule,
+//     workflow_call, merge_group).
 export const PRIVILEGED_TRIGGERS = [
   "pull_request_target",
   "workflow_run",
@@ -790,7 +795,9 @@ export function checkReleaseBotLogin(value, file = RELEASE_BOT_LOGIN_VARIABLE) {
 }
 
 // ---------------------------------------------------------------------------
-// CODEOWNERS: a faithful simulation of how GitHub evaluates the file.
+// CODEOWNERS: a simulation that follows GitHub's documented CODEOWNERS syntax.
+// The matcher follows GitHub's documentation and has not been verified against
+// GitHub itself.
 //
 // A rule is `pattern owner...`; the LAST rule whose pattern matches a path owns
 // it. Patterns are gitignore-style, as GitHub documents them:

@@ -73,11 +73,12 @@ export const EXPECTED_GOVERNANCE_FILES = [
   "scripts/security/scan-history.sh",
 ];
 
-// The triggers that run in the base repository's default-branch context with
-// its secrets and a write-capable token (P) AND can be caused by, or carry free
-// text from, an outside actor who is not a repository collaborator (Q).
-// pull_request_review and pull_request_review_comment (P for same-repository
-// runs, Q for fork reviewers, whose runs have no secrets) and
+// The triggers that run in the base repository's context (for most the default
+// branch, for pull_request_target the PR base branch) with its secrets and a
+// write-capable token (P) AND can be caused by, or carry free text from, an
+// outside actor who is not a repository collaborator (Q).
+// pull_request_review and pull_request_review_comment (same-repository runs get
+// secrets but run on the PR merge ref, so P is not met as defined) and
 // repository_dispatch (P holds; Q fails because sending needs write access, but
 // client_payload is free text) are denied defensively. Also the workflow file
 // base names the owner approved for them (none today; growing it is a reviewed,
