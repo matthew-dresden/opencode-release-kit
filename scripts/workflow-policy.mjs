@@ -597,7 +597,7 @@ function checkOnMergeKey(file, doc) {
 function checkPrivilegedTriggers(file, doc, privilegedAllowlist) {
   if (privilegedAllowlist.includes(path.basename(file))) return [];
   return privilegedTriggersIn(file, doc.on).map((trigger) =>
-    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which runs in the base repository's default-branch context with its secrets and a write-capable token and can be caused by, or carries free text from, an outside actor (not a repository collaborator); use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
+    violation(file, "privileged-trigger", `workflow ${file} uses the privileged trigger "${trigger}", which can run in the base repository's context with its secrets and a write-capable token, or carries free text from (or can be caused by) an outside actor (not a repository collaborator); use "pull_request" (no secrets, read-only token for forks) or ask the owner for a PRIVILEGED_TRIGGER_ALLOWLIST entry`),
   );
 }
 
