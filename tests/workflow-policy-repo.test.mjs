@@ -1138,14 +1138,30 @@ describe("checkRepository: the required jobs inside each required workflow", () 
     assert.ok(violations[0].message.includes('"lint"'), violations[0].message);
   });
 
-  it("still accepts a job id without name: and without a matrix, a literal name beside an exclude, and a matrix name without exclude", () => {
+  it("still accepts a job id without name: and without a matrix, and a matrix name that expands to the check", () => {
     const plain = "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps: []\n";
     assert.deepEqual(checkRequiredJobs("w.yml", plain, ["lint"]), []);
-    const literal = "jobs:\n  a:\n    name: lint\n    strategy:\n      matrix:\n        os: [x]\n        exclude:\n          - os: y\n    steps: []\n";
-    assert.deepEqual(checkRequiredJobs("w.yml", literal, ["lint"]), []);
     const expanded = "jobs:\n  a:\n    name: check (${{ matrix.os }})\n    strategy:\n      matrix:\n        os: [x]\n    steps: []\n";
     assert.deepEqual(checkRequiredJobs("w.yml", expanded, ["check (x)"]), []);
   });
+
+  it("still emits the job id of a job with a strategy but no matrix and no name: (fail-fast alone adds nothing to the check name)", () => {
+    const text = "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    strategy:\n      fail-fast: false\n    steps: []\n";
+    assert.deepEqual(checkRequiredJobs("w.yml", text, ["lint"]), []);
+  });
+
+  for (const [name, matrix] of [
+    ["a matrix", "        os: [x]\n"],
+    ["a matrix with an exclude", "        os: [x]\n        exclude:\n          - os: y\n"],
+    ["an include-only matrix", "        include:\n          - os: x\n"],
+  ]) {
+    it(`emits nothing for a job with ${name} and a literal name: (GitHub appends the matrix values, so the bare name is never the check)`, () => {
+      const text = `jobs:\n  a:\n    name: lint\n    strategy:\n      matrix:\n${matrix}    steps: []\n`;
+      const violations = checkRequiredJobs("w.yml", text, ["lint"]);
+      assert.deepEqual(rules(violations), ["required-job"]);
+      assert.ok(violations[0].message.includes('"lint"'), violations[0].message);
+    });
+  }
 
   it("reports one violation per missing check, in the order of the requirement list", () => {
     const violations = mutated("ci.yml", (document) => {

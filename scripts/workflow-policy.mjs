@@ -46,9 +46,10 @@ import { parse, parseDocument } from "yaml";
 // names the branch ruleset requires it to emit. A job emits its `name:` (else
 // its job id); a name holding `${{ matrix.<key> }}` is expanded over the literal
 // values of that matrix key, one check per value. A job that is a reusable-
-// workflow caller (`uses:`), a matrix job without `name:`, or a matrix-named job
-// whose matrix has an `exclude` emits nothing (fail closed). Matching is by name
-// only: a job-level `if:` that skips a required job is reviewed by hand.
+// workflow caller (`uses:`), a matrix job whose name has no matrix reference or
+// that has no name at all, or a matrix-named job whose matrix has an `exclude`
+// emits nothing (fail closed). Matching is by name only: a job-level `if:` that
+// skips a required job is reviewed by hand.
 export const REQUIRED_WORKFLOW_CHECKS = {
   "ci.yml": ["pr-title", "lint", "test", "license-check", "workflow-policy", "version-immutability"],
   "actionlint.yml": ["actionlint"],
@@ -599,7 +600,10 @@ function workflowDocument(file, doc) {
 // a requirement (fail closed):
 //   - a reusable-workflow caller (`uses:`): the checks come from the called
 //     workflow and are named `<caller> / <called job>`;
-//   - a matrix job without `name:`: GitHub names it `<id> (<values>)`, not the bare id;
+//   - a matrix job whose name has no matrix reference (a literal `name:`) or
+//     that has no name: GitHub appends the matrix values (`<name> (<values>)`,
+//     `<id> (<values>)`), so the bare name or id is never the check. A job with
+//     `strategy:` but no `matrix` is not a matrix job and emits as usual;
 //   - a name that is not a string, holds an expression other than one matrix
 //     key, or names a matrix key whose values cannot be read or are not scalars;
 //   - a matrix-named job whose matrix has an `exclude`: which combinations
@@ -610,10 +614,11 @@ function workflowDocument(file, doc) {
 function emittedCheckNames(jobId, job) {
   if (job.uses !== undefined) return [];
   const matrix = job.strategy?.matrix;
-  if (job.name === undefined) return matrix === undefined ? [jobId] : [];
+  const bareNames = (name) => (matrix === undefined ? [name] : []);
+  if (job.name === undefined) return bareNames(jobId);
   if (typeof job.name !== "string") return [];
   const keys = new Set([...job.name.matchAll(MATRIX_REFERENCE)].map((match) => match[1]));
-  if (keys.size === 0) return job.name.includes("${{") ? [] : [job.name];
+  if (keys.size === 0) return job.name.includes("${{") ? [] : bareNames(job.name);
   if (keys.size > 1 || (isMapping(matrix) && Object.keys(matrix).some((key) => key.toLowerCase() === MATRIX_EXCLUDE_KEY))) return [];
   const [key] = keys;
   const values = matrixValues(job, key);
