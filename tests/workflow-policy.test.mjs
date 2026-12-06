@@ -282,6 +282,35 @@ describe("missing-version-comment", () => {
   });
 });
 
+describe("local-action-outside-scan", () => {
+  const OUTSIDE = ["./", "./.", "./tools/x", "./ci/foo", "./actions/../tools/x", "./.github/../tools/x", "./../x", "./actionsx/y", "./.github-extra/x", "./Actions/x"];
+  const INSIDE = ["./actions", "./actions/x", "./actions/a/../b", "./actions//x", "./.github/actions/x", "./.github/workflows/x.yml", "./.github"];
+  const asStep = (uses) => workflow({ checkoutUses: JSON.stringify(uses), checkoutWith: "" });
+  const asJob = (uses) => workflow().replace("jobs:", `jobs:\n  call:\n    permissions:\n      contents: read\n    uses: ${JSON.stringify(uses)}`);
+
+  for (const uses of OUTSIDE) {
+    it(`flags the local reference ${JSON.stringify(uses)} (a step, a job and a composite action step)`, () => {
+      for (const text of [asStep(uses), asJob(uses)]) {
+        const violations = checkWorkflow("fixture.yml", text);
+        assert.deepEqual(violations.map((v) => v.rule), ["local-action-outside-scan"], text);
+        assertViolation(violations, "local-action-outside-scan", `"${uses}"`);
+        assertViolation(violations, "local-action-outside-scan", "only actions/ and .github/ are scanned");
+      }
+      const action = checkAction("actions/x/action.yml", compositeAction(`- uses: ${JSON.stringify(uses)}`));
+      assert.deepEqual(action.map((v) => v.rule), ["local-action-outside-scan"]);
+      assert.equal(action[0].file, "actions/x/action.yml");
+    });
+  }
+
+  for (const uses of INSIDE) {
+    it(`accepts the local reference ${JSON.stringify(uses)} (a step, a job and a composite action step)`, () => {
+      assert.deepEqual(rulesOf(asStep(uses)), []);
+      assert.deepEqual(rulesOf(asJob(uses)), []);
+      assert.deepEqual(checkAction("actions/x/action.yml", compositeAction(`- uses: ${JSON.stringify(uses)}`)), []);
+    });
+  }
+});
+
 describe("missing-shell", () => {
   const bad = [
     ["no shell", null],

@@ -2,7 +2,7 @@
 // lists, dependabot, CODEOWNERS, the gitleaks configuration, composite
 // actions, and the checkRepository wiring that ties them together.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
@@ -347,6 +347,109 @@ describe("checkRepository: composite actions", () => {
     writeRepoFile(dir, "actions/a/action.yml", "x");
     writeRepoFile(dir, "actions/m/other.yml", "x");
     assert.deepEqual(listActionFiles(dir), ["actions/a/action.yml", "actions/z/action.yml"]);
+  });
+});
+
+describe("checkRepository: no directory is skipped inside the action search roots", () => {
+  const badAction = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
+
+  for (const rel of ["actions/node_modules/x/action.yml", ".github/actions/node_modules/x/action.yml", "actions/.git/x/action.yml", ".github/node_modules/action.yml"]) {
+    it(`lists and checks ${rel}`, () => {
+      const dir = scratchRepo();
+      writeRepoFile(dir, rel, badAction);
+      assert.ok(listActionFiles(dir).includes(rel), JSON.stringify(listActionFiles(dir)));
+      assert.deepEqual(checkRepository(dir).map((v) => `${v.file}:${v.rule}`), [`${rel}:missing-shell`]);
+    });
+  }
+
+  it("still skips node_modules and .git for the repository-wide inline allow marker walk, even below an action root", () => {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "actions/node_modules/pkg/index.js", INLINE_ALLOW_MARKER);
+    writeRepoFile(dir, ".github/node_modules/pkg/index.js", INLINE_ALLOW_MARKER);
+    assert.deepEqual(checkRepository(dir), []);
+  });
+});
+
+describe("checkRepository: symlinks under the action search roots", () => {
+  const located = (violations) => violations.map((v) => `${v.file}:${v.rule}`);
+  const badAction = compositeAction(joinSteps(runScript("echo hi", { shell: null })));
+
+  // A scratch repository plus a real directory (outside the action roots) a link can point at.
+  function repoWithTarget() {
+    const dir = scratchRepo();
+    writeRepoFile(dir, "tools/real/action.yml", badAction);
+    writeRepoFile(dir, "tools/file.yml", "x: 1\n");
+    return dir;
+  }
+  const link = (dir, target, rel) => {
+    mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    symlinkSync(target, path.join(dir, rel));
+  };
+
+  it("reports a symlinked action file under its relative path, and does not follow it", () => {
+    const dir = repoWithTarget();
+    link(dir, "../../tools/real/action.yml", "actions/x/action.yml");
+    const violations = checkRepository(dir);
+    assert.deepEqual(located(violations), ["actions/x/action.yml:symlink-in-action-roots"]);
+    assert.ok(violations[0].message.includes("actions/x/action.yml") && violations[0].message.includes("symbolic link"), violations[0].message);
+    assert.deepEqual(listActionFiles(dir), []);
+  });
+
+  it("reports a symlinked directory and does not follow it (the bad action behind it is not read)", () => {
+    const dir = repoWithTarget();
+    link(dir, "../tools/real", "actions/linked");
+    assert.deepEqual(located(checkRepository(dir)), ["actions/linked:symlink-in-action-roots"]);
+    assert.deepEqual(listActionFiles(dir), []);
+  });
+
+  it("reports a symlink under .github, below a subdirectory and inside a node_modules directory", () => {
+    const dir = repoWithTarget();
+    link(dir, "../../tools/real", ".github/actions/ln");
+    link(dir, "../../../tools/file.yml", ".github/workflows/sub/deep.yml");
+    link(dir, "../../tools/real", "actions/node_modules/pkg");
+    assert.deepEqual(located(checkRepository(dir)), [
+      ".github/actions/ln:symlink-in-action-roots",
+      ".github/workflows/sub/deep.yml:symlink-in-action-roots",
+      "actions/node_modules/pkg:symlink-in-action-roots",
+    ]);
+  });
+
+  it("reports a symlinked workflow file in .github/workflows", () => {
+    const dir = repoWithTarget();
+    link(dir, "ci.yml", ".github/workflows/alias.yml");
+    assert.deepEqual(located(checkRepository(dir)), [".github/workflows/alias.yml:symlink-in-action-roots"]);
+  });
+
+  it("reports a dangling symlink (nothing is silently skipped)", () => {
+    const dir = repoWithTarget();
+    link(dir, "../nowhere", "actions/dangling");
+    assert.deepEqual(located(checkRepository(dir)), ["actions/dangling:symlink-in-action-roots"]);
+  });
+
+  it("reports a search root that is itself a symlink, and does not walk through it", () => {
+    const dir = repoWithTarget();
+    link(dir, "tools", "actions");
+    assert.deepEqual(located(checkRepository(dir)), ["actions:symlink-in-action-roots"]);
+    assert.deepEqual(listActionFiles(dir), []);
+  });
+
+  it("reports a dangling search root symlink", () => {
+    const dir = repoWithTarget();
+    link(dir, "nowhere", "actions");
+    assert.deepEqual(located(checkRepository(dir)), ["actions:symlink-in-action-roots"]);
+  });
+
+  it("does not report a symlink outside the action roots", () => {
+    const dir = repoWithTarget();
+    link(dir, "tools/real", "docs-link");
+    assert.deepEqual(checkRepository(dir), []);
+  });
+
+  it("reports every symlink in sorted order, one violation each", () => {
+    const dir = repoWithTarget();
+    link(dir, "../tools/file.yml", "actions/b.yml");
+    link(dir, "../tools/file.yml", "actions/a.yml");
+    assert.deepEqual(located(checkRepository(dir)), ["actions/a.yml:symlink-in-action-roots", "actions/b.yml:symlink-in-action-roots"]);
   });
 });
 
