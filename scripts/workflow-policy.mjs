@@ -31,7 +31,10 @@ import { parse, parseDocument } from "yaml";
 // The workflow files the repository must always ship, each with the status-check
 // names the branch ruleset requires it to emit. A job emits its `name:` (else
 // its job id); a name holding `${{ matrix.<key> }}` is expanded over the literal
-// values of that matrix key, one check per value.
+// values of that matrix key, one check per value. A job that is a reusable-
+// workflow caller (`uses:`), a matrix job without `name:`, or a matrix-named job
+// whose matrix has an `exclude` emits nothing (fail closed). Matching is by name
+// only: a job-level `if:` that skips a required job is reviewed by hand.
 export const REQUIRED_WORKFLOW_CHECKS = {
   "ci.yml": ["pr-title", "lint", "test", "license-check", "workflow-policy", "version-immutability"],
   "actionlint.yml": ["actionlint"],
@@ -177,6 +180,7 @@ const HOSTED_RUNNER = /^(?:(?:ubuntu|windows|macos)-(?:latest|\d+(?:\.\d+)*)(?:-
 const MATRIX_EXPRESSION = /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/;
 // Every `${{ matrix.<key> }}` inside a longer text (a job name).
 const MATRIX_REFERENCE = /\$\{\{\s*matrix\.([\w-]+)\s*\}\}/g;
+const MATRIX_EXCLUDE_KEY = "exclude";
 const CURL_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*(?:\S*\/)?curl(?:\s|$)/;
 const GH_PR_CHECKOUT = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*gh\s+pr\s+(?:checkout|co)(?:\s|$)/;
 const GIT_PR_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*git\s+(?:fetch|checkout|switch|pull|merge)\s/;
@@ -547,16 +551,27 @@ function workflowDocument(file, doc) {
 }
 
 // The status-check names a job emits: its `name:` (else its job id), with a
-// `${{ matrix.<key> }}` name expanded over that key's literal values. A name
-// that cannot be fully resolved emits nothing, so it can never satisfy a
-// requirement: a non-string name, an expression other than one matrix key, a
-// matrix key whose values cannot be read, or a non-scalar matrix value.
+// `${{ matrix.<key> }}` name expanded over that key's literal values. Whatever
+// cannot be known from the workflow file emits nothing, so it can never satisfy
+// a requirement (fail closed):
+//   - a reusable-workflow caller (`uses:`): the checks come from the called
+//     workflow and are named `<caller> / <called job>`;
+//   - a matrix job without `name:`: GitHub names it `<id> (<values>)`, not the bare id;
+//   - a name that is not a string, holds an expression other than one matrix
+//     key, or names a matrix key whose values cannot be read or are not scalars;
+//   - a matrix-named job whose matrix has an `exclude`: which combinations
+//     remain is not resolved here, so the expansion could name a check that is
+//     never run.
+// Matching is by name only. A job-level `if:` can still skip a job that emits a
+// required name; that is reviewed by hand, not machine-checked.
 function emittedCheckNames(jobId, job) {
-  if (job.name === undefined) return [jobId];
+  if (job.uses !== undefined) return [];
+  const matrix = job.strategy?.matrix;
+  if (job.name === undefined) return matrix === undefined ? [jobId] : [];
   if (typeof job.name !== "string") return [];
   const keys = new Set([...job.name.matchAll(MATRIX_REFERENCE)].map((match) => match[1]));
   if (keys.size === 0) return job.name.includes("${{") ? [] : [job.name];
-  if (keys.size > 1) return [];
+  if (keys.size > 1 || (isMapping(matrix) && Object.hasOwn(matrix, MATRIX_EXCLUDE_KEY))) return [];
   const [key] = keys;
   const values = matrixValues(job, key);
   if (values === null) return [];

@@ -23,6 +23,7 @@ import {
   checkGitleaksConfig,
   checkReleaseBotLogin,
   checkRepository,
+  checkRequiredJobs,
   checkWorkflow,
   listActionFiles,
   listWorkflowFiles,
@@ -827,6 +828,38 @@ describe("checkRepository: the required jobs inside each required workflow", () 
   it("does not satisfy a check from a job whose name: is not a string", () => {
     const violations = mutated("ci.yml", (document) => document.setIn(["jobs", "lint", "name"], 12));
     assertMissing(violations, "ci.yml", "lint");
+  });
+
+  it("emits nothing for the codeql matrix job when its matrix has an exclude (fail closed: which combinations remain is not resolved), so analyze (actions) is reported", () => {
+    const violations = mutated(MATRIX_WORKFLOW, (document) => {
+      document.setIn(["jobs", MATRIX_JOB, "strategy", "matrix", "exclude"], [{ language: "actions" }]);
+    });
+    assert.deepEqual(located(violations), MATRIX_CHECKS.map(() => `.github/workflows/${MATRIX_WORKFLOW}:required-job`));
+    assert.ok(violations.some((v) => v.message.includes('"analyze (actions)"')), JSON.stringify(violations));
+  });
+
+  it("reports the check of a required job that became a reusable-workflow call (uses:), whether it keeps its id or its name:", () => {
+    for (const job of ["  lint:\n    uses: ./.github/workflows/x.yml", '  other:\n    name: lint\n    uses: ./.github/workflows/x.yml']) {
+      const violations = checkRequiredJobs("w.yml", `jobs:\n${job}\n`, ["lint"]);
+      assert.deepEqual(rules(violations), ["required-job"], job);
+      assert.ok(violations[0].message.includes('"lint"'), violations[0].message);
+    }
+  });
+
+  it("reports the id of a matrix job without a name: (GitHub names it <id> (<values>), not the bare id)", () => {
+    const text = "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n    steps: []\n";
+    const violations = checkRequiredJobs("w.yml", text, ["lint"]);
+    assert.deepEqual(rules(violations), ["required-job"]);
+    assert.ok(violations[0].message.includes('"lint"'), violations[0].message);
+  });
+
+  it("still accepts a job id without name: and without a matrix, a literal name beside an exclude, and a matrix name without exclude", () => {
+    const plain = "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps: []\n";
+    assert.deepEqual(checkRequiredJobs("w.yml", plain, ["lint"]), []);
+    const literal = "jobs:\n  a:\n    name: lint\n    strategy:\n      matrix:\n        os: [x]\n        exclude:\n          - os: y\n    steps: []\n";
+    assert.deepEqual(checkRequiredJobs("w.yml", literal, ["lint"]), []);
+    const expanded = "jobs:\n  a:\n    name: check (${{ matrix.os }})\n    strategy:\n      matrix:\n        os: [x]\n    steps: []\n";
+    assert.deepEqual(checkRequiredJobs("w.yml", expanded, ["check (x)"]), []);
   });
 
   it("reports one violation per missing check, in the order of the requirement list", () => {
