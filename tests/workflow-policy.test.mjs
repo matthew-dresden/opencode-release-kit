@@ -749,6 +749,11 @@ describe("privileged-trigger", () => {
     ["a trigger reached through a YAML alias inside an array", "x-trigger: &t workflow_run\non: [push, *t]", ["workflow_run"]],
     ["a trigger reached through a YAML alias as a mapping key", "x-trigger: &t pull_request_target\non:\n  *t :", ["pull_request_target"]],
     ["a mapping reached through a YAML alias", "x-on: &o\n  workflow_run:\n    workflows: [CI]\non: *o", ["workflow_run"]],
+    ["a string with surrounding whitespace", 'on: " Pull_Request_Target "', ["pull_request_target"]],
+    ["a flow list entry with surrounding whitespace", 'on: [push, " Pull_Request_Target "]', ["pull_request_target"]],
+    ["a block list entry with surrounding tab and space", 'on:\n  - "\t workflow_run \t"', ["workflow_run"]],
+    ["a mapping key with surrounding whitespace", 'on:\n  " Pull_Request_Target ":', ["pull_request_target"]],
+    ["a mapping key with surrounding whitespace and configuration", 'on:\n  "  WORKFLOW_RUN ":\n    workflows: [CI]', ["workflow_run"]],
   ];
   for (const [name, on, expected] of denied) {
     it(`denies ${name}`, () => {
@@ -1363,6 +1368,9 @@ describe("checkWorkflow input handling", () => {
     ["an empty string", 'on: ""\n'],
     ["a whitespace-only string", 'on: "   "\n'],
     ["a merge of nothing into an otherwise empty mapping", "on:\n  <<: []\n"],
+    ["a merge of an empty mapping (no trigger name after merge keys are expanded)", "on:\n  <<: {}\n"],
+    ["a mapping with a blank key", 'on:\n  "":\n'],
+    ["a mapping with a whitespace-only key", 'on:\n  "  ":\n'],
   ];
   for (const [name, on] of noReadableTrigger) {
     it(`fails loudly, naming the file, on ${name}`, () => {

@@ -11,8 +11,9 @@
 // unparseable workflow can never read as "no violations". That includes a
 // workflow whose `on` cannot be read: missing, null, a number or a boolean; an
 // empty or whitespace-only string; `[]` or `{}`; a list holding any entry that
-// is not a non-empty string; or a `<<` merge key whose value is not a mapping
-// or a list of mappings. The error names the file.
+// is not a non-empty string; a mapping that resolves to no trigger name once
+// its merge keys are expanded; a mapping with a blank key; or a `<<` merge key
+// whose value is not a mapping or a list of mappings. The error names the file.
 //
 // Scope: every .yml/.yaml file directly in .github/workflows (extension in any
 // case) and every action file (named action.yml or action.yaml, in any case:
@@ -104,22 +105,29 @@ export const CODEOWNERS_CRITICAL_FILES = ["scripts/workflow-policy.mjs", "script
 export const RELEASE_BOT_LOGIN_VARIABLE = "RELEASE_BOT_LOGIN";
 export const RELEASE_BOT_LOGIN_PATTERN = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\[bot\]$/;
 
-// Triggers denied by default. Selection criterion: the event runs in the base
-// repository's default-branch context with its secrets and a write-capable
-// token, or its payload is free text from actors without write access (a fork
-// contributor, an issue or comment author, a wiki editor, any GitHub user for
-// fork and watch). Three are denied DEFENSIVELY rather than because they
-// strictly meet it: pull_request_review and pull_request_review_comment (for a
-// fork PR they run read-only without secrets, like pull_request, but their
-// payload is free text and a same-repository run has secrets), and
-// repository_dispatch (it needs write access to send, but carries a free-text
-// client_payload). A workflow using one is denied unless its file base name is
-// in the allowlist below.
-// Deliberately NOT denied: pull_request (fork-safe: no secrets, read-only
-// token); push, create, delete, release, workflow_dispatch, workflow_call,
-// schedule and merge_group (they need write access or are not externally
-// triggerable); check_run, check_suite, status, deployment_status and
-// registry_package (produced by apps and CI, not by outside actors).
+// Triggers denied by default. Selection criterion, two clauses: (1) the event
+// runs in the base repository's default-branch context with its secrets and a
+// write-capable token, or (2) its payload is free text from actors without
+// write access (a fork contributor, an issue or comment author, a wiki editor,
+// any GitHub user for fork and watch). Three are denied DEFENSIVELY because
+// each fails one clause:
+//   - pull_request_review and pull_request_review_comment meet the free-text
+//     clause (a fork reviewer writes the text) but, for a fork PR, run with a
+//     read-only token and no secrets, like pull_request. They are denied
+//     because a same-repository run does have secrets.
+//   - repository_dispatch needs write access to send, so it does not meet the
+//     outside-actor clause; it is denied only because its client_payload is
+//     free text.
+// A workflow using one is denied unless its file base name is in the allowlist
+// below.
+// Deliberately NOT denied (the list is not exhaustive; others, such as public,
+// deployment and project, are not denied either): pull_request (fork-safe: no
+// secrets, read-only token); push, create, delete, release, workflow_dispatch,
+// workflow_call, schedule and merge_group (they need write access or are not
+// externally triggerable); label and milestone (the triage role is required to
+// trigger them, they are not outside actors); check_run, check_suite, status,
+// deployment_status and registry_package (produced by apps and CI, not by
+// outside actors).
 export const PRIVILEGED_TRIGGERS = [
   "pull_request_target",
   "workflow_run",
@@ -289,9 +297,10 @@ function triggerNames(file, on) {
 }
 
 // The privileged triggers a workflow uses, in PRIVILEGED_TRIGGERS order, each
-// once. Matched case-insensitively so an unusual spelling fails closed.
+// once. Matched case-insensitively and with surrounding whitespace trimmed, so
+// an unusual spelling fails closed.
 function privilegedTriggersIn(file, on) {
-  const used = new Set(triggerNames(file, on).map((name) => name.toLowerCase()));
+  const used = new Set(triggerNames(file, on).map((name) => name.trim().toLowerCase()));
   return PRIVILEGED_TRIGGERS.filter((trigger) => used.has(trigger));
 }
 
