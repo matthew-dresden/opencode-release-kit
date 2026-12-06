@@ -110,7 +110,7 @@ jobs:
 
       - name: Workflow policy tests (positive and negative fixtures)
         shell: bash
-        run: node --test tests/workflow-policy.test.mjs tests/workflow-policy-repo.test.mjs tests/check-workflows-cli.test.mjs
+        run: node --test tests/workflow-policy.test.mjs tests/workflow-policy-repo.test.mjs tests/check-workflows-cli.test.mjs tests/codeowners-matcher.test.mjs
 
   version-immutability:
     # Release-bot PRs are exempt: the release pipeline owns the version field.
