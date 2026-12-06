@@ -118,6 +118,12 @@ describe("unpinned-action", () => {
     ["a second @ inside the path", `a/b/c@d@${SHA}`],
     ["an empty path after the slash", `a/b/@${SHA}`],
     ["docker with an empty image name", `docker://@sha256:${"a".repeat(64)}`],
+    ["a space in the path", `a/b/c d@${SHA}`],
+    ["a path starting with a dot", `.evil/repo@main`],
+    ["a parent-relative path", `../x`],
+    ["a dot-slash prefix without the slash", `.x`],
+    ["docker with a second reference mid-string", `docker://alpine:3 docker://x@sha256:${"a".repeat(64)}`],
+    ["docker with a space in the image name", `docker://alp ine@sha256:${"a".repeat(64)}`],
     ["a colon in the owner", `own:er/repo@${SHA}`],
     ["a question mark in the owner", `own?er/repo@${SHA}`],
     ["an equals sign in the owner", `own=er/repo@${SHA}`],
@@ -218,6 +224,11 @@ describe("missing-version-comment", () => {
       assert.deepEqual(rulesOf(workflow({ checkoutUses: `actions/checkout@${SHA} ${comment}` })), []);
     });
   }
+
+  it("says the comment must be on the same line as uses:", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ checkoutUses: `actions/checkout@${SHA}` }));
+    assertViolation(violations, "missing-version-comment", "on the same line as uses:");
+  });
 
   it("flags a quoted uses value without a comment", () => {
     const text = workflow({ checkoutUses: `"actions/checkout@${SHA}"` });
@@ -350,6 +361,8 @@ describe("permissions", () => {
     ["top-level read-all and no job block", { top: "permissions: read-all", jobPermissions: "" }],
     ["top-level read scopes and no job block", { top: "permissions:\n  contents: read", jobPermissions: "" }],
     ["top-level empty block and no job block", { top: "permissions: {}", jobPermissions: "" }],
+    ["top-level contents: none and no job block", { top: "permissions:\n  contents: none", jobPermissions: "" }],
+    ["top-level read and none scopes together", { top: "permissions:\n  contents: read\n  issues: none", jobPermissions: "" }],
     ["per-job permissions and no top-level block", { top: "" }],
   ];
   for (const [name, options] of allowed) {
@@ -384,6 +397,29 @@ describe("event-interpolation-in-run", () => {
     ["github.event.inputs", "github.event.inputs.name"],
     ["a function wrapping an event field", "format('{0}', github.event.issue.title)"],
     ["an unsafe field next to a safe one", "github.event_name == 'push' && github.ref_name"],
+    // env.*, steps.*.outputs.* and needs.*.outputs.* are expanded into the
+    // script text exactly like github.event.*: a value copied through them
+    // is the same injection.
+    ["env field", "env.FOO"],
+    ["upper-case env field", "ENV.FOO"],
+    ["bracket env", "env['FOO']"],
+    ["bare env object", "env"],
+    ["toJSON(env)", "toJSON(env)"],
+    ["a function wrapping an env field", "format('{0}', env.T)"],
+    ["step output", "steps.build.outputs.value"],
+    ["step output with a hyphenated id", "steps.my-id.outputs.v"],
+    ["bracket step output", "steps['build'].outputs.value"],
+    ["bracket outputs key", "steps.build['outputs'].value"],
+    ["the whole outputs map", "steps.build.outputs"],
+    ["a bare step reference", "steps.build"],
+    ["toJSON(steps)", "toJSON(steps)"],
+    ["needs output", "needs.build.outputs.value"],
+    ["bracket needs output", "needs['build'].outputs.value"],
+    ["a bare needs reference", "needs.build"],
+    ["toJSON(needs)", "toJSON(needs)"],
+    ["an empty step id before outcome", "steps..outcome"],
+    ["a longer word than outcome", "steps.x.outcomes"],
+    ["a longer word than result", "needs.a.resultant"],
   ];
   for (const [name, expression] of flagged) {
     it(`flags ${name}: \${{ ${expression} }}`, () => {
@@ -420,7 +456,7 @@ describe("event-interpolation-in-run", () => {
 
   it("reports one violation per unsafe expression and ignores the safe ones", () => {
     const text = workflow({
-      steps: runScript("echo ${{ github.sha }} ${{ github.event.issue.title }} ${{ github.ref_name }} ${{ steps.x.outputs.y }}", { name: "unsafe" }),
+      steps: runScript("echo ${{ github.sha }} ${{ github.event.issue.title }} ${{ github.ref_name }} ${{ matrix.os }}", { name: "unsafe" }),
     });
     const violations = checkWorkflow("fixture.yml", text);
     assert.deepEqual(violations.map((v) => v.rule), ["event-interpolation-in-run", "event-interpolation-in-run"]);
@@ -451,19 +487,31 @@ describe("event-interpolation-in-run", () => {
     "github.reference",
     "runner.temp",
     "matrix.os",
-    "needs.build.outputs.value",
-    // steps.*.outputs and env.* are intermediate values: their provenance is
-    // decided by the earlier step that produced them, which this same rule
-    // already polices. Flagging them would force pointless indirection.
-    "steps.build.outputs.value",
-    "env.FOO",
+    // result/outcome/conclusion are fixed vocabularies, not free text
+    "needs.build.result",
+    "needs.build.result == 'success'",
+    "steps.build.outcome",
+    "steps.build.conclusion",
+    // matrix values are literals from the workflow file itself
+    "matrix.env",
+    "matrix.env.x",
+    "matrix.environment",
     // names that merely end with, or start with, a flagged word
-    "steps.x.outputs.mygithub",
-    "steps.pregithub.event.x",
-    "steps.pregithub.ref",
-    "steps.preinputs.outputs.x",
-    "steps.inputs_x.outputs.y",
-    "format('{0}', env.githubfoo)",
+    "matrix.mygithub",
+    "matrix.pregithub.event",
+    "matrix.pregithub.ref",
+    "matrix.preinputs.x",
+    "matrix.inputs_x",
+    "matrix.myenv",
+    "matrix.steps.outputs.x",
+    "matrix.needs.outputs.x",
+    "matrix.steps",
+    "environment",
+    "stepsfoo",
+    "needsfoo",
+    "matrix.mysteps.outputs.y",
+    "matrix.myneeds.outputs.y",
+    "format('{0}', matrix.githubfoo)",
     "github.ref_protected",
     "github.actor_id",
   ];
@@ -472,6 +520,32 @@ describe("event-interpolation-in-run", () => {
       assert.deepEqual(rulesOf(workflow({ steps: runScript(`echo "\${{ ${expression} }}"`) })), []);
     });
   }
+
+  it("flags the probed bypass: an untrusted value copied through env: and read as env.* in run", () => {
+    const step = `- name: copy\n        shell: bash\n        env:\n          T: \${{ github.event.pull_request.title }}\n        run: echo "\${{ env.T }}"`;
+    const violations = checkWorkflow("fixture.yml", workflow({ steps: step }));
+    assert.deepEqual(violations.map((v) => v.rule), ["event-interpolation-in-run"]);
+    assertViolation(violations, "event-interpolation-in-run", "env.T");
+    assertViolation(violations, "event-interpolation-in-run", 'read it as "$VAR"');
+  });
+
+  it("flags the probed bypass: an untrusted step output expanded in a later run", () => {
+    const first = `- id: title\n        name: produce\n        shell: bash\n        env:\n          T: \${{ github.event.pull_request.title }}\n        run: echo "value=$T" >> "$GITHUB_OUTPUT"`;
+    const second = runScript('echo "${{ steps.title.outputs.value }}"', { name: "consume" });
+    const violations = checkWorkflow("fixture.yml", workflow({ steps: joinSteps(first, second) }));
+    assert.deepEqual(violations.map((v) => v.rule), ["event-interpolation-in-run"]);
+    assertViolation(violations, "event-interpolation-in-run", "steps.title.outputs.value");
+  });
+
+  it("flags env.* inside with.script", () => {
+    const text = workflow({ steps: withScript(`owner/some-action@${SHA}`, "run('${{ env.T }}')") });
+    assertViolation(checkWorkflow("fixture.yml", text), "event-interpolation-in-run", "env.T");
+  });
+
+  it("allows reading the same values as shell variables", () => {
+    const step = `- name: ok\n        shell: bash\n        env:\n          T: \${{ github.event.pull_request.title }}\n          OUT: \${{ steps.title.outputs.value }}\n          RES: \${{ needs.build.result }}\n        run: echo "$T $OUT $RES"`;
+    assert.deepEqual(rulesOf(workflow({ steps: step })), []);
+  });
 
   it("allows an untrusted value passed through env: (the safe pattern)", () => {
     const step = `- name: safe\n        shell: bash\n        env:\n          PR_TITLE: \${{ github.event.pull_request.title }}\n          REF: \${{ github.head_ref }}\n          WHO: \${{ inputs.who }}\n        run: echo "$PR_TITLE $REF $WHO"`;
@@ -612,6 +686,17 @@ describe("checkout-persist-credentials", () => {
     assert.deepEqual(rulesOf(workflow({ checkoutWith: "with:\n          persist-credentials: 'false'" })), []);
   });
 
+  const notCheckouts = [
+    ["a third-party action whose name ends in checkout", `evil/my-checkout@${SHA}`],
+    ["an action whose name merely starts with actions/checkout", `actions/checkoutx@${SHA}`],
+    ["a reference that only contains actions/checkout@", `evil/actions/checkout@${SHA}`],
+  ];
+  for (const [name, ref] of notCheckouts) {
+    it(`does not treat ${name} as a checkout`, () => {
+      assert.deepEqual(rulesOf(workflow({ checkoutUses: `${ref} # v1`, checkoutWith: "" })), []);
+    });
+  }
+
   it("does not apply to other actions", () => {
     assert.deepEqual(rulesOf(workflow({ checkoutUses: `actions/setup-node@${SHA} # v1.2.3`, checkoutWith: "" })), []);
   });
@@ -654,6 +739,14 @@ describe("non-github-hosted-runner", () => {
     ["a dangling dash", "ubuntu-"],
     ["a missing major version", "ubuntu-.04"],
     ["a dangling dot", "ubuntu-22."],
+    ["a dangling suffix dash", "ubuntu-latest-"],
+    ["a dangling dash after a suffix", "ubuntu-latest-arm-"],
+    ["a doubled dash", "ubuntu-latest--large"],
+    ["a nested label list", "[[ubuntu-latest]]"],
+    ["ubuntu-slim with a suffix", "ubuntu-slim-large"],
+    ["a matrix expression with no strategy", "${{ matrix.os }}"],
+    ["text before a matrix expression", "ubuntu-${{ matrix.os }}"],
+    ["text after a matrix expression", "${{ matrix.os }}-large"],
   ];
   for (const [name, runsOn] of bad) {
     it(`flags ${name} (${runsOn})`, () => {
@@ -673,6 +766,10 @@ describe("non-github-hosted-runner", () => {
     "ubuntu-latest-large",
     "macos-13-intel",
     "windows-latest-arm64",
+    "ubuntu-slim",
+    "ubuntu-latest-arm-large",
+    "macos-latest-xlarge-intel",
+    "ubuntu-22.04-arm64-large",
     "Ubuntu-Latest",
     "[ubuntu-latest]",
     "[ubuntu-latest, macos-latest]",
@@ -682,6 +779,85 @@ describe("non-github-hosted-runner", () => {
       assert.deepEqual(rulesOf(workflow({ runsOn })), []);
     });
   }
+
+  const matrixJob = (strategy, runsOn = "${{ matrix.os }}") => workflow({ runsOn, jobExtra: strategy });
+
+  it("resolves runs-on: ${{ matrix.os }} against literal matrix values and accepts hosted ones", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        os: [ubuntu-latest, macos-14, ubuntu-slim]");
+    assert.deepEqual(rulesOf(text), []);
+  });
+
+  it("rejects a self-hosted label hiding in the matrix values", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        os: [ubuntu-latest, self-hosted]");
+    const violations = checkWorkflow("fixture.yml", text);
+    assert.deepEqual(violations.map((v) => v.rule), ["non-github-hosted-runner"]);
+    assertViolation(violations, "non-github-hosted-runner", "self-hosted");
+  });
+
+  it("resolves matrix include entries too", () => {
+    const ok = matrixJob("strategy:\n      matrix:\n        include:\n          - os: ubuntu-latest\n          - os: windows-latest");
+    assert.deepEqual(rulesOf(ok), []);
+    const bad = matrixJob("strategy:\n      matrix:\n        include:\n          - os: ubuntu-latest\n          - os: my-box");
+    assertViolation(checkWorkflow("fixture.yml", bad), "non-github-hosted-runner", "my-box");
+  });
+
+  it("ignores include entries that lack the key, or that are not mappings", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        include:\n          - os: ubuntu-latest\n          - arch: arm\n          -\n          - stray");
+    assert.deepEqual(rulesOf(text), []);
+  });
+
+  it("resolves both the matrix list and include values together", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        os: [ubuntu-latest]\n        include:\n          - os: my-box");
+    assertViolation(checkWorkflow("fixture.yml", text), "non-github-hosted-runner", "my-box");
+  });
+
+  it("does not treat text around a matrix expression as a matrix reference", () => {
+    const strategy = "strategy:\n      matrix:\n        os: [ubuntu-latest]";
+    for (const runsOn of ["ubuntu-${{ matrix.os }}", "${{ matrix.os }}-large"]) {
+      const violations = checkWorkflow("fixture.yml", matrixJob(strategy, runsOn));
+      assertViolation(violations, "non-github-hosted-runner", "runs on");
+      assert.ok(!violations[0].message.includes("cannot be resolved"), violations[0].message);
+    }
+  });
+
+  it("does not treat an empty matrix key as a matrix reference", () => {
+    const violations = checkWorkflow("fixture.yml", matrixJob("strategy:\n      matrix:\n        os: [ubuntu-latest]", "${{ matrix. }}"));
+    assertViolation(violations, "non-github-hosted-runner", "runs on");
+    assert.ok(!violations[0].message.includes("cannot be resolved"), violations[0].message);
+  });
+
+  it("rejects a matrix key that has no literal values, with a clear message", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        other: [a]");
+    const violations = checkWorkflow("fixture.yml", text);
+    assert.deepEqual(violations.map((v) => v.rule), ["non-github-hosted-runner"]);
+    assertViolation(violations, "non-github-hosted-runner", "cannot be resolved to literal labels");
+    assertViolation(violations, "non-github-hosted-runner", "declare strategy.matrix.os as a literal list");
+  });
+
+  it("rejects a matrix defined by an expression (fromJSON)", () => {
+    const text = matrixJob("strategy:\n      matrix: ${{ fromJSON(needs.x.outputs.m) }}");
+    assertViolation(checkWorkflow("fixture.yml", text), "non-github-hosted-runner", "cannot be resolved to literal labels");
+  });
+
+  it("rejects a matrix key whose value is not a list", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        os: ubuntu-latest");
+    assertViolation(checkWorkflow("fixture.yml", text), "non-github-hosted-runner", "cannot be resolved to literal labels");
+  });
+
+  it("rejects a matrix value that is itself an expression", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        os: ['${{ inputs.os }}']");
+    assert.ok(rulesOf(text).includes("non-github-hosted-runner"));
+  });
+
+  it("resolves a matrix expression inside a runs-on list", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        os: [ubuntu-latest]", '["${{ matrix.os }}", macos-14]');
+    assert.deepEqual(rulesOf(text), []);
+  });
+
+  it("tolerates spacing inside the matrix expression", () => {
+    const text = matrixJob("strategy:\n      matrix:\n        os: [ubuntu-latest]", "${{matrix.os}}");
+    assert.deepEqual(rulesOf(text), []);
+  });
 
   it("skips a reusable-workflow job (no runs-on)", () => {
     const text = workflow().replace("jobs:", "jobs:\n  call:\n    permissions:\n      contents: read\n    uses: ./.github/workflows/x.yml");
@@ -711,6 +887,13 @@ describe("curl-insecure", () => {
     ["a misspelled --proto=https", "curl --proto=https --tlsv1.2 -fsSL https://example.invalid/x"],
     ["a longer proto value", "curl --proto '=httpsx' --tlsv1.2 -fsSL https://example.invalid/x"],
     ["a longer tls flag", "curl --proto '=https' --tlsv1.20 -fsSL https://example.invalid/x"],
+    ["two environment prefixes", "A=1 B=2 curl -fsSL https://example.invalid/x"],
+    ["--proto without the = (https)", "curl --proto https --tlsv1.2 -fsSL https://example.invalid/x"],
+    ["--proto with a + instead of =", "curl --proto +https --tlsv1.2 -fsSL https://example.invalid/x"],
+    ["--tlsv1.0", "curl --proto '=https' --tlsv1.0 -fsSL https://example.invalid/x"],
+    ["--tlsv1.1", "curl --proto '=https' --tlsv1.1 -fsSL https://example.invalid/x"],
+    ["--tlsv1.4", "curl --proto '=https' --tlsv1.4 -fsSL https://example.invalid/x"],
+    ["--tlsv1x2", "curl --proto '=https' --tlsv1x2 -fsSL https://example.invalid/x"],
   ];
   for (const [name, script] of bad) {
     it(`flags curl with ${name}`, () => {
@@ -815,6 +998,201 @@ describe("checkWorkflow input handling", () => {
   it("tolerates a job with no steps", () => {
     const text = "name: x\non: push\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n";
     assert.deepEqual(checkWorkflow("fixture.yml", text), []);
+  });
+});
+
+describe("unpinned-container-image", () => {
+  const digest = `@sha256:${"a".repeat(64)}`;
+  const container = (image) => `container:\n      image: ${image}`;
+  const service = (image) => `services:\n      db:\n        image: ${image}`;
+
+  const bad = [
+    ["a tag only", "node:20"],
+    ["no tag at all", "node"],
+    ["a 63-hex digest", `node@sha256:${"a".repeat(63)}`],
+    ["a 65-hex digest", `node@sha256:${"a".repeat(65)}`],
+    ["an uppercase digest", `node@sha256:${"A".repeat(64)}`],
+    ["a digest followed by text", `node${digest} extra`],
+    ["a digest in the middle", `node${digest}:20`],
+    ["a space in the name", `no de${digest}`],
+    ["an expression", "${{ matrix.image }}"],
+    ["an empty image name", digest],
+  ];
+  for (const [name, image] of bad) {
+    it(`flags a container image with ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ jobExtra: container(JSON.stringify(image)) }));
+      assert.deepEqual(violations.map((v) => v.rule), ["unpinned-container-image"]);
+      assertViolation(violations, "unpinned-container-image", '"build"');
+    });
+
+    it(`flags a service image with ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ jobExtra: service(JSON.stringify(image)) }));
+      assert.deepEqual(violations.map((v) => v.rule), ["unpinned-container-image"]);
+      assertViolation(violations, "unpinned-container-image", '"db"');
+    });
+  }
+
+  it("flags a container given as a string", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ jobExtra: "container: node:20" }));
+    assert.deepEqual(violations.map((v) => v.rule), ["unpinned-container-image"]);
+  });
+
+  it("flags a container mapping without an image", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ jobExtra: "container:\n      options: --user 1000" }));
+    assert.deepEqual(violations.map((v) => v.rule), ["unpinned-container-image"]);
+  });
+
+  it("flags a service without an image", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ jobExtra: "services:\n      db:\n        env:\n          X: y" }));
+    assert.deepEqual(violations.map((v) => v.rule), ["unpinned-container-image"]);
+  });
+
+  it("reports every unpinned service", () => {
+    const text = workflow({ jobExtra: "services:\n      a:\n        image: x:1\n      b:\n        image: y:2" });
+    assert.deepEqual(rulesOf(text), ["unpinned-container-image", "unpinned-container-image"]);
+  });
+
+  const good = [
+    ["a name with a digest", `node${digest}`],
+    ["a registry path with a digest", `ghcr.io/owner/image${digest}`],
+    ["a tag plus a digest", `node:20${digest}`],
+    ["a digest using every hex character", `node@sha256:${"0123456789abcdef".repeat(4)}`],
+  ];
+  for (const [name, image] of good) {
+    it(`accepts a container and a service pinned as ${name}`, () => {
+      assert.deepEqual(rulesOf(workflow({ jobExtra: container(image) })), []);
+      assert.deepEqual(rulesOf(workflow({ jobExtra: service(image) })), []);
+      assert.deepEqual(rulesOf(workflow({ jobExtra: `container: ${image}` })), []);
+    });
+  }
+
+  it("allows a job with neither container nor services", () => {
+    assert.deepEqual(rulesOf(workflow()), []);
+  });
+});
+
+describe("pull_request_target / workflow_run: derived refs and run bodies", () => {
+  const PRT = "on:\n  pull_request_target:";
+  const WR = "on:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]";
+  const checkoutWith = (key, value) => `with:\n          persist-credentials: false\n          ${key}: "${value}"`;
+
+  const derived = ["env.REF", "steps.x.outputs.ref", "needs.a.outputs.ref", "ENV.REF", "env['REF']", "format('{0}', env.REF)"];
+  for (const on of [PRT, WR]) {
+    for (const expression of derived) {
+      for (const key of ["ref", "repository"]) {
+        it(`flags ${key}: \${{ ${expression} }} (cannot be proven not to be PR-controlled)`, () => {
+          const violations = checkWorkflow("fixture.yml", workflow({ on, checkoutWith: checkoutWith(key, `\${{ ${expression} }}`) }));
+          assert.deepEqual(violations.map((v) => v.rule), ["pull-request-target-checkout"]);
+          assertViolation(violations, "pull-request-target-checkout", expression);
+          assertViolation(violations, "pull-request-target-checkout", `takes the ${key} `);
+          assertViolation(violations, "pull-request-target-checkout", "in a pull_request_target/workflow_run workflow");
+        });
+      }
+    }
+  }
+
+  it("does not treat a literal branch name that merely starts with env as derived", () => {
+    assert.deepEqual(rulesOf(workflow({ on: PRT, checkoutWith: "with:\n          persist-credentials: false\n          ref: env-main" })), []);
+  });
+
+  const notDerived = ["matrix.env.x", "matrix.steps.x", "matrix.needs.x", "environment", "stepsx", "needsx"];
+  for (const expression of notDerived) {
+    it(`does not treat \${{ ${expression} }} as derived from env/steps/needs`, () => {
+      assert.deepEqual(rulesOf(workflow({ on: PRT, checkoutWith: checkoutWith("ref", `\${{ ${expression} }}`) })), []);
+    });
+  }
+
+  it("does not flag matrix-derived refs", () => {
+    assert.deepEqual(rulesOf(workflow({ on: PRT, checkoutWith: checkoutWith("ref", "${{ matrix.ref }}") })), []);
+  });
+
+  it("allows derived refs in a pull_request workflow", () => {
+    assert.deepEqual(rulesOf(workflow({ on: "on:\n  pull_request:", checkoutWith: checkoutWith("ref", "${{ env.REF }}") })), []);
+  });
+
+  const forbiddenRuns = [
+    ["gh pr checkout", "gh pr checkout 123"],
+    ["gh pr co", "gh pr co 123"],
+    ["gh pr checkout after other commands", "echo start\ngh pr checkout \"$PR\""],
+    ["git fetch of refs/pull", "git fetch origin refs/pull/123/head"],
+    ["git fetch of the pull/N/head shorthand", "git fetch origin pull/123/head:pr"],
+    ["git fetch of a merge ref", "git fetch origin refs/pull/123/merge"],
+    ["git checkout of refs/pull", "git checkout refs/pull/123/head"],
+    ["git switch to refs/pull", "git switch --detach refs/pull/123/head"],
+    ["git pull of refs/pull", "git pull origin refs/pull/123/head"],
+    ["git merge of refs/pull", "git merge refs/pull/123/head"],
+    ["git fetch split across continuation lines", "git fetch origin \\\n  refs/pull/123/head"],
+    ["git checkout of the PR head sha", "git checkout ${{ github.event.pull_request.head.sha }}"],
+    ["a bare gh pr checkout", "gh pr checkout"],
+    ["gh pr checkout with extra spaces", "gh  pr  checkout  1"],
+    ["git fetch with extra spaces", "git  fetch  origin  refs/pull/123/head"],
+    ["git fetch of the pull/N/merge shorthand", "git fetch origin pull/1/merge:pr"],
+    ["git checkout separated by tabs", "git\tcheckout\trefs/pull/1/head"],
+  ];
+  for (const on of [PRT, WR]) {
+    for (const [name, script] of forbiddenRuns) {
+      it(`flags ${name} in a ${on.includes("workflow_run") ? "workflow_run" : "pull_request_target"} run body`, () => {
+        const violations = checkWorkflow("fixture.yml", workflow({ on, steps: runScript(script, { name: "fetch" }) }));
+        const hit = violations.find((v) => v.rule === "pull-request-target-checkout");
+        assert.ok(hit, JSON.stringify(violations));
+        assert.ok(hit.message.includes('"fetch"'), hit.message);
+        assert.ok(hit.message.includes("in a pull_request_target/workflow_run workflow"), hit.message);
+      });
+    }
+  }
+
+  const wrappers = [
+    ["a semicolon", "cd /x; CMD"],
+    ["&&", "a && CMD"],
+    ["a single &", "a & CMD"],
+    ["a pipe", "a | CMD"],
+    ["a subshell", "(CMD)"],
+    ["backticks", "x=`CMD`"],
+    ["a command substitution", "x=$(CMD)"],
+    ["an env prefix with a long name", "FOO_BAR=1 CMD"],
+    ["an empty env value", "FOO= CMD"],
+    ["two spaces after an env prefix", "A=1  CMD"],
+    ["two env prefixes", "A=1 B=2 CMD"],
+  ];
+  for (const [command, cmd] of [["gh pr checkout", "gh pr checkout 1"], ["git fetch of a PR ref", "git fetch origin refs/pull/1/head"]]) {
+    for (const [name, template] of wrappers) {
+      it(`flags ${command} after ${name}`, () => {
+        const violations = checkWorkflow("fixture.yml", workflow({ on: PRT, steps: runScript(template.replace("CMD", cmd), { name: "fetch" }) }));
+        assert.ok(violations.some((v) => v.rule === "pull-request-target-checkout"), JSON.stringify(violations));
+      });
+    }
+  }
+
+  const allowedRuns = [
+    ["git fetch of main", "git fetch origin main"],
+    ["git checkout of a branch", "git checkout main"],
+    ["echo mentioning refs/pull", "echo refs/pull/123/head"],
+    ["gh pr view", "gh pr view 123"],
+    ["a comment-like pr checkout word elsewhere", "echo gh pr checkout"],
+    ["echo of a git fetch of a PR ref", "echo git fetch origin refs/pull/1/head"],
+    ["a name ending in pull", "git fetch origin mypull/1/head:x"],
+    ["a nested path after pull/", "git fetch origin pull/a/b/head"],
+    ["an empty segment after pull/", "git fetch origin pull//head"],
+    ["pull/N/heads", "git fetch origin pull/1/heads"],
+    ["a word=value token that is not an assignment (gh)", "=1 gh pr checkout 1"],
+    ["a word=value token that is not an assignment (git)", "=1 git fetch origin refs/pull/1/head"],
+    ["an assignment glued to gh", "FOO=1gh pr checkout 1"],
+    ["an assignment glued to git", "FOO=1git fetch origin refs/pull/1/head"],
+    ["ghpr", "ghpr checkout 1"],
+    ["gh prcheckout", "gh prcheckout 1"],
+    ["gh pr checkoutx", "gh pr checkoutx 1"],
+    ["gitfetch", "gitfetch origin refs/pull/1/head"],
+    ["git fetchx", "git fetchx origin refs/pull/1/head"],
+  ];
+  for (const [name, script] of allowedRuns) {
+    it(`allows ${name} in a pull_request_target run body`, () => {
+      assert.deepEqual(rulesOf(workflow({ on: PRT, steps: runScript(script) })), []);
+    });
+  }
+
+  it("allows gh pr checkout and PR-ref fetches in a pull_request workflow (the rule is for privileged triggers)", () => {
+    const text = workflow({ on: "on:\n  pull_request:", steps: runScript("gh pr checkout 1\ngit fetch origin refs/pull/1/head") });
+    assert.deepEqual(rulesOf(text), []);
   });
 });
 

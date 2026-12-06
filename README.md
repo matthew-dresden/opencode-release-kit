@@ -81,18 +81,19 @@ Every pull request runs these checks (check names as emitted):
 
 Workflows and composite actions (step rules):
 
-- every `uses:` is pinned to a full 40-hex commit SHA (docker images to a `sha256` digest) and a SHA pin carries a trailing `# vX.Y.Z` comment; local `./` actions are exempt,
+- every `uses:` is pinned to a full 40-hex commit SHA (docker images to a `sha256` digest) and a SHA pin carries a trailing `# vX.Y.Z` comment on the same line as `uses:`; local `./` actions are exempt,
 - every `run:` step sets `shell: bash` explicitly,
-- no attacker-controllable expression (`github.event.*`, `github.head_ref`, `github.ref_name`, `github.ref`, `github.actor`, `github.triggering_actor`, `inputs.*`, the bare `github` object, any bracket form) inside a `run:` script or a `with.script` input; pass it through `env:`,
+- no attacker-controllable expression (`github.event.*`, `github.head_ref`, `github.ref_name`, `github.ref`, `github.actor`, `github.triggering_actor`, `inputs.*`, the bare `github` object, any bracket form) and no value copied through `env.*`, `steps.*.outputs.*` or `needs.*.outputs.*` inside a `run:` script or a `with.script` input (`${{ }}` is expanded into the script text, so a copied value is the same injection); pass it through the step's own `env:` and read it as `"$VAR"`. `matrix.*`, `steps.*.outcome` and `needs.*.result` are not flagged,
 - every `actions/checkout` sets `persist-credentials: false`,
 - every `curl` in a script passes `--proto '=https'` and `--tlsv1.2` (or `1.3`).
 
 Workflows only (job rules):
 
 - permissions are declared (top level or on every job), nothing at the top level grants a write scope, and no job uses `write-all`,
-- `runs-on` is a literal GitHub-hosted label (`ubuntu-*`, `windows-*`, `macos-*`); no self-hosted or custom label,
+- `runs-on` is a literal GitHub-hosted label (`ubuntu-*`, `windows-*`, `macos-*`, `ubuntu-slim`); no self-hosted or custom label. A `${{ matrix.x }}` runner is resolved against the literal values in `strategy.matrix` (the list and `include`); an unresolvable one is rejected,
+- every `container` and `services.*.image` is pinned by an `@sha256:<64 hex>` digest,
 - no job passes `secrets: inherit`,
-- a `pull_request_target` or `workflow_run` workflow does not check out the PR head (ref or repository),
+- a `pull_request_target` or `workflow_run` workflow does not check out the PR head (ref or repository), does not take a checkout `ref`/`repository` from an `env`/`steps`/`needs` value (it cannot be proven not to be PR-controlled), and does not run `gh pr checkout` or `git fetch`/`checkout`/`switch`/`pull`/`merge` of a PR ref in a `run:` body,
 - `actionlint.yml` has no `paths`/`paths-ignore` filter on any trigger.
 
 Repository files:

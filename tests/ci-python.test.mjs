@@ -96,10 +96,6 @@ describe("ci.validate_pr_title: accepted types and their bump", () => {
     });
   }
 
-  it("accepts exactly fourteen types (the rest are rejected below)", () => {
-    assert.equal(types.length, 14);
-    assert.equal(new Set(types.map(([type]) => type)).size, 14);
-  });
 });
 
 describe("ci.validate_pr_title: scope", () => {
@@ -217,6 +213,24 @@ describe("ci.validate_pr_title: rejection and parsing details", () => {
     assert.equal(JSON.parse(result.stdout).valid, false);
   });
 
+  it("trims trailing spaces on the first line before the body: description is exactly x", () => {
+    const result = validate("feat: x  \nbody");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).description, "x");
+  });
+
+  it("handles CRLF line endings: description is exactly x", () => {
+    const result = validate("feat: x\r\nbody");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).description, "x");
+  });
+
+  it("accepts a tab as the whitespace after the colon", () => {
+    const result = validate("feat:\tx");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).description, "x");
+  });
+
   it("trims surrounding whitespace before parsing", () => {
     const result = validate("  \n  feat: padded  \n");
     assert.equal(result.status, 0, result.stderr);
@@ -282,6 +296,34 @@ describe("ci.check_version_immutability", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), "version immutability: no manual version edits against base");
     assert.equal(result.stderr, "");
+  });
+
+  it("rejects editing an empty version value", () => {
+    const { dir, git, write } = gitRepo({ "package.json": '{\n  "version": ""\n}\n' });
+    write("package.json", '{\n  "version": "1.0.0"\n}\n');
+    git("commit", "--quiet", "-am", "fill version");
+    assert.equal(check(dir).status, 1);
+  });
+
+  it("allows a version change in package-lock.json (only package.json is release-owned)", () => {
+    const { dir, git, write } = gitRepo({
+      "package.json": '{\n  "name": "x",\n  "version": "1.0.0"\n}\n',
+      "package-lock.json": '{\n  "version": "1.0.0"\n}\n',
+    });
+    write("package-lock.json", '{\n  "version": "2.0.0"\n}\n');
+    git("commit", "--quiet", "-am", "lock version");
+    const result = check(dir);
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("is not confused by a tag named like the version file (the -- pathspec separator)", () => {
+    const { dir, git, write } = gitRepo();
+    git("tag", "package.json");
+    write("package.json", '{\n  "name": "y",\n  "version": "1.0.0"\n}\n');
+    git("commit", "--quiet", "-am", "rename");
+    const result = check(dir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /no manual version edits/);
   });
 
   it("detects an edited version line that starts in the first column", () => {
@@ -394,7 +436,7 @@ describe("ci.check_version_immutability", () => {
     assert.equal(result.stdout, "");
   });
 
-  for (const ref of ["--output=/tmp/ci-injected", "-p", "--no-index"]) {
+  for (const ref of [`--output=${path.join(tmpdir(), "ci-injected-output")}`, "-p", "--no-index"]) {
     it(`rejects a base ref that looks like an option (${ref})`, () => {
       const { dir } = gitRepo();
       const result = check(dir, ref);

@@ -1,9 +1,10 @@
 """Validate that a PR title or commit message follows conventional commit format.
 
 Provenance: copied unchanged from ci/validate_pr_title.py of
-github.com/matthew-dresden/opencode-model-profiles (byte-identical in all eight
-sibling plugin repositories), itself adapted from the prose-style release
-pipeline (import package renamed to ci).
+github.com/matthew-dresden/opencode-model-profiles (byte-identical in the seven
+sibling plugin repositories that have a ci/ package; opencode-anthropic-multi-account
+has none), itself adapted from the prose-style release pipeline (import package
+renamed to ci).
 
 Parses the message against the conventional commit regex pattern and returns
 structured JSON with the parsed components and the inferred version bump level.

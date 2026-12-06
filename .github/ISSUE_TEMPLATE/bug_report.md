@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Something in a script, action, or workflow behaves wrongly
+about: Something in a script or workflow behaves wrongly (composite actions are planned; none are published yet)
 title: '[BUG] '
 labels: 'bug'
 assignees: ''
@@ -13,7 +13,7 @@ What is wrong, in one or two sentences.
 ## Steps to reproduce
 
 1. Caller repository and the kit SHA it pins
-2. Workflow or action invoked, with inputs
+2. Workflow or script invoked, with inputs (or the composite action, once the kit publishes any)
 3. What happened
 
 ## Expected behavior

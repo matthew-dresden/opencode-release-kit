@@ -1,7 +1,8 @@
 """Shared constants for the conventional-commit CI checks.
 
-Copied from the sibling repositories' ci/constants.py (identical in all eight;
-originally adapted from github.com/matthew-dresden/prose-style). Only what the
+Copied from the sibling repositories' ci/constants.py (identical in the seven
+siblings that have a ci/ package; originally adapted from
+github.com/matthew-dresden/prose-style). Only what the
 two modules in this package use is kept: the version-bearing file list and the
 conventional-commit parsing tables. The release pipeline unit re-adds what it
 needs (release commit prefix, changelog sections, tag prefix), with tests.

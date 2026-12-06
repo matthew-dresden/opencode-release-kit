@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -319,6 +319,52 @@ describe("githooks/pre-push", () => {
     assert.match(output(blocked), /leaks found: 1\b/);
     assert.match(output(blocked), /PUSH BLOCKED/);
     assert.ok(!output(blocked).includes(fresh), "hook output must not contain the secret value");
+  });
+});
+
+describe("scan-history.sh with the repository's own .gitleaks.toml (custom PEM rule)", () => {
+  // The header is assembled at runtime so no PEM-shaped literal exists in the source.
+  const pemHeader = ["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].join(" ");
+
+  async function makePemRepo(label, { withPem }) {
+    const repo = await makeRepo(label);
+    await writeFile(join(repo.dir, ".gitleaks.toml"), readFileSync(join(repoRoot, ".gitleaks.toml"), "utf8"));
+    await writeFile(join(repo.dir, BASELINE_FILE), "[]\n");
+    mustRun("git", ["add", ".gitleaks.toml", BASELINE_FILE], repo.ctx);
+    mustRun("git", ["commit", "--quiet", "-m", "config"], repo.ctx);
+    if (withPem) await commitFile(repo, "key.txt", `${pemHeader}\n`, "add a pem header");
+    return repo;
+  }
+
+  it("passes on a repository with the config and no PEM header", async () => {
+    const repo = await makePemRepo("pem-clean", { withPem: false });
+    const result = scan(repo);
+    assert.equal(result.status, 0, output(result));
+  });
+
+  it("blocks a PEM header from the repository root and names the custom rule", async () => {
+    const repo = await makePemRepo("pem-root", { withPem: true });
+    const result = scan(repo);
+    assert.equal(result.status, LEAKS_FOUND_EXIT, output(result));
+    assert.match(output(result), /pem-private-key-block/);
+    assert.match(output(result), /File:\s+key\.txt/);
+  });
+
+  it("blocks a PEM header when scanned from a subdirectory (the config is found at the repository root)", async () => {
+    const repo = await makePemRepo("pem-subdir", { withPem: true });
+    await mkdir(join(repo.dir, "deep", "er"), { recursive: true });
+    const result = run("sh", [scanScript], { cwd: join(repo.dir, "deep", "er"), env: repo.ctx.env });
+    assert.equal(result.status, LEAKS_FOUND_EXIT, output(result));
+    assert.match(output(result), /pem-private-key-block/);
+  });
+
+  it("does not block the same PEM header when the config is absent (proving the rule comes from .gitleaks.toml)", async () => {
+    const repo = await makeRepo("pem-no-config");
+    await writeFile(join(repo.dir, BASELINE_FILE), "[]\n");
+    mustRun("git", ["add", BASELINE_FILE], repo.ctx);
+    await commitFile(repo, "key.txt", `${pemHeader}\n`, "add a pem header");
+    const result = scan(repo);
+    assert.equal(result.status, 0, output(result));
   });
 });
 

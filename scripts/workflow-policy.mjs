@@ -63,6 +63,8 @@ const SKIPPED_DIRECTORIES = new Set([".git", "node_modules"]);
 // owner/repo[/path]@<40 lowercase hex>
 const ACTION_PIN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^@\s]+)?@[0-9a-f]{40}$/;
 const DOCKER_DIGEST = /^docker:\/\/\S+@sha256:[0-9a-f]{64}$/;
+// A container or service image: name[:tag]@sha256:<64 lowercase hex>
+const IMAGE_DIGEST = /^\S+@sha256:[0-9a-f]{64}$/;
 // A trailing comment such as `# v4.1.2`, `# v4`, `# v1.2.3-rc.1 (note)`.
 const VERSION_COMMENT = /^\s*v\d+(?:\.\d+)*(?:[-+][\w.]+)?(?:\s|$)/;
 const EXPRESSION = /\$\{\{([\s\S]*?)\}\}/g;
@@ -75,24 +77,34 @@ const EXPRESSION = /\$\{\{([\s\S]*?)\}\}/g;
 //   - inputs (any form)
 //   - the bare github object (toJSON(github)); this also covers dynamic
 //     github[...] indexing, since `github` is then not followed by a dot
-// Deliberately NOT flagged: steps.*.outputs.*, env.*, needs.*.outputs.*,
-// matrix.*. They are intermediate values whose provenance is decided by the
-// step that produced them, and that step is itself subject to this rule (an
-// untrusted value can only reach them through an expression we already flag,
-// or through env:, which is the sanctioned pattern). Flagging them would force
-// indirection with no safety gain.
+//   - env.*, steps.*.outputs.* and needs.*.outputs.*, and the bare env / steps /
+//     needs objects: `${{ }}` is expanded into the script text before the shell
+//     runs, so a value that was copied through env: or a step output is the
+//     same injection (env: T: ${{ github.event.pull_request.title }} followed by
+//     run: echo "${{ env.T }}" is exploitable). The safe pattern is to pass the
+//     value through the step's own env: and read it as "$VAR".
+// Deliberately NOT flagged: matrix.* (literals from the workflow file itself),
+// and the fixed-vocabulary fields steps.*.outcome / .conclusion and
+// needs.*.result, which carry no free text.
 const UNTRUSTED_CONTEXTS = [
   /\bgithub\.event\b/,
   /\bgithub\.(?:head_ref|ref_name|ref|actor|triggering_actor)\b/,
   /\binputs\b/,
   /\bgithub\b(?!\.)/,
+  /(?<![.\w])env\b/,
+  /(?<![.\w])(?:steps|needs)\b(?!\.[\w-]+\.(?:outcome|conclusion|result)\b)/,
 ];
-const PR_HEAD_REF = /github\.event\.pull_request\.(?:head|merge)|github\.head_ref|refs\/pull\/|github\.event\.workflow_run\.head/;
+// Values derived from other steps or jobs could carry a PR-controlled ref.
+const DERIVED_CONTEXT = /(?<![.\w])(?:env|steps|needs)\b/;
+const PR_HEAD_REF = /github\.event\.pull_request\.(?:head|merge)|github\.head_ref|refs\/pull\/|\bpull\/[^\s/]+\/(?:head|merge)\b|github\.event\.workflow_run\.head/;
 const PR_HEAD_REPOSITORY = /\.head\.repo|head_repository/;
 const PATH_FILTER_KEYS = ["paths", "paths-ignore"];
 // GitHub-hosted runner labels only (public repository policy).
-const HOSTED_RUNNER = /^(?:ubuntu|windows|macos)-(?:latest|\d+(?:\.\d+)*)(?:-(?:arm(?:64)?|xlarge|large|intel))*$/i;
+const HOSTED_RUNNER = /^(?:(?:ubuntu|windows|macos)-(?:latest|\d+(?:\.\d+)*)(?:-(?:arm(?:64)?|xlarge|large|intel))*|ubuntu-slim)$/i;
+const MATRIX_EXPRESSION = /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/;
 const CURL_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*(?:\S*\/)?curl(?:\s|$)/;
+const GH_PR_CHECKOUT = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*gh\s+pr\s+(?:checkout|co)(?:\s|$)/;
+const GIT_PR_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*git\s+(?:fetch|checkout|switch|pull|merge)\s/;
 const CURL_PROTO = /--proto\s+['"]?=https['"]?(?=\s|$)/;
 const CURL_TLS = /--tlsv1\.[23](?=\s|$)/;
 const CODEOWNER = /^(?:@[\w.-]+(?:\/[\w.-]+)?|[^@\s]+@[^@\s]+\.[^@\s]+)$/;
@@ -132,14 +144,20 @@ function normalizeExpression(text) {
   return text.toLowerCase().replace(/\[\s*(['"])([^'"]*)\1\s*\]/g, ".$2");
 }
 
-function untrustedExpressions(script) {
-  return [...script.matchAll(EXPRESSION)]
-    .map((match) => match[1].replace(/\s+/g, " ").trim())
-    .filter((expression) => {
-      const normalized = normalizeExpression(expression);
-      return UNTRUSTED_CONTEXTS.some((pattern) => pattern.test(normalized));
-    });
+// The `${{ ... }}` expressions in a text, whitespace collapsed to single spaces.
+function expressionsIn(text) {
+  return [...text.matchAll(EXPRESSION)].map((match) => match[1].replace(/\s+/g, " ").trim());
 }
+
+const matchesAny = (patterns, expression) => {
+  const normalized = normalizeExpression(expression);
+  return patterns.some((pattern) => pattern.test(normalized));
+};
+
+// Script lines with backslash continuations joined.
+const logicalLines = (script) => script.replace(/\\\r?\n/g, " ").split(/\r?\n/);
+
+const untrustedExpressions = (script) => expressionsIn(script).filter((expression) => matchesAny(UNTRUSTED_CONTEXTS, expression));
 
 const usesOf = (step) => (typeof step.uses === "string" ? step.uses.toLowerCase() : "");
 const isCheckout = (step) => usesOf(step).startsWith("actions/checkout@");
@@ -161,7 +179,7 @@ function workflowEntries(doc) {
   const entries = [];
   for (const [jobId, job] of Object.entries(doc.jobs)) {
     if (!isMapping(job)) continue;
-    if (typeof job.uses === "string") entries.push({ label: `job "${jobId}"`, path: ["jobs", jobId], node: job, isJob: true });
+    entries.push({ label: `job "${jobId}"`, path: ["jobs", jobId], node: job, isJob: true });
     entries.push(...stepEntries(`job "${jobId}"`, ["jobs", jobId, "steps"], job.steps));
   }
   return entries;
@@ -178,7 +196,7 @@ function checkPins(file, document, entries) {
     } else if (!value.startsWith("docker://")) {
       const comment = document.getIn([...entryPath, "uses"], true)?.comment ?? "";
       if (!VERSION_COMMENT.test(comment)) {
-        violations.push(violation(file, "missing-version-comment", `${label} uses "${value}": a SHA pin needs a trailing "# vX.Y.Z" version comment`));
+        violations.push(violation(file, "missing-version-comment", `${label} uses "${value}": a SHA pin needs a trailing "# vX.Y.Z" version comment on the same line as uses:`));
       }
     }
   }
@@ -207,7 +225,7 @@ function checkInterpolation(file, entries) {
   for (const { label, node } of entries) {
     for (const [kind, script] of scriptsOf(node)) {
       for (const expression of untrustedExpressions(script)) {
-        violations.push(violation(file, "event-interpolation-in-run", `${label} interpolates "\${{ ${expression} }}" into a ${kind}; pass it through env: instead`));
+        violations.push(violation(file, "event-interpolation-in-run", `${label} interpolates "\${{ ${expression} }}" into a ${kind}; pass it through the step's env: and read it as "$VAR"`));
       }
     }
   }
@@ -225,8 +243,7 @@ function checkCurl(file, entries) {
   const violations = [];
   for (const { label, node } of entries) {
     if (typeof node.run !== "string") continue;
-    const logicalLines = node.run.replace(/\\\r?\n/g, " ").split(/\r?\n/);
-    for (const line of logicalLines) {
+    for (const line of logicalLines(node.run)) {
       if (CURL_COMMAND.test(line) && !(CURL_PROTO.test(line) && CURL_TLS.test(line))) {
         violations.push(violation(file, "curl-insecure", `${label} runs curl without --proto '=https' and --tlsv1.2: ${line.trim()}`));
       }
@@ -263,15 +280,71 @@ function checkPermissions(file, doc) {
   return violations;
 }
 
+// The literal values a matrix key can take (its list plus include entries), or
+// null when they cannot be read from the workflow file.
+function matrixValues(job, key) {
+  const matrix = job.strategy?.matrix;
+  if (!isMapping(matrix)) return null;
+  const values = [];
+  if (key in matrix) {
+    if (!Array.isArray(matrix[key])) return null;
+    values.push(...matrix[key]);
+  }
+  if (Array.isArray(matrix.include)) {
+    for (const entry of matrix.include) {
+      if (isMapping(entry) && key in entry) values.push(entry[key]);
+    }
+  }
+  return values.length > 0 ? values : null;
+}
+
+// runs-on labels with `${{ matrix.key }}` replaced by the matrix's literal
+// values; `unresolved` names the first expression that cannot be resolved.
+function runnerLabels(job) {
+  const labels = [];
+  for (const label of Array.isArray(job["runs-on"]) ? job["runs-on"] : [job["runs-on"]]) {
+    const matrixReference = typeof label === "string" ? MATRIX_EXPRESSION.exec(label) : null;
+    if (matrixReference === null) {
+      labels.push(label);
+      continue;
+    }
+    const values = matrixValues(job, matrixReference[1]);
+    if (values === null) return { labels, unresolved: { expression: label, key: matrixReference[1] } };
+    labels.push(...values);
+  }
+  return { labels, unresolved: null };
+}
+
 function checkRunners(file, doc) {
   const violations = [];
   for (const [jobId, job] of Object.entries(doc.jobs)) {
     if (!isMapping(job) || job["runs-on"] === undefined) continue;
-    const runsOn = job["runs-on"];
-    const labels = Array.isArray(runsOn) ? runsOn : [runsOn];
-    const hosted = labels.length > 0 && labels.every((label) => typeof label === "string" && HOSTED_RUNNER.test(label));
-    if (!hosted) {
-      violations.push(violation(file, "non-github-hosted-runner", `job "${jobId}" runs on ${JSON.stringify(runsOn)}; only literal GitHub-hosted labels (ubuntu-*, windows-*, macos-*) are allowed in this public repository`));
+    const { labels, unresolved } = runnerLabels(job);
+    if (unresolved !== null) {
+      violations.push(violation(file, "non-github-hosted-runner", `job "${jobId}" runs-on "${unresolved.expression}" cannot be resolved to literal labels; declare strategy.matrix.${unresolved.key} as a literal list of GitHub-hosted labels`));
+    } else if (!(labels.length > 0 && labels.every((label) => typeof label === "string" && HOSTED_RUNNER.test(label)))) {
+      violations.push(violation(file, "non-github-hosted-runner", `job "${jobId}" runs on ${JSON.stringify(labels)}; only literal GitHub-hosted labels (ubuntu-*, windows-*, macos-*, ubuntu-slim) are allowed in this public repository`));
+    }
+  }
+  return violations;
+}
+
+function checkContainerImages(file, doc) {
+  const violations = [];
+  const unpinned = (image) => typeof image !== "string" || !IMAGE_DIGEST.test(image);
+  for (const [jobId, job] of Object.entries(doc.jobs)) {
+    if (!isMapping(job)) continue;
+    if (job.container !== undefined) {
+      const image = isMapping(job.container) ? job.container.image : job.container;
+      if (unpinned(image)) {
+        violations.push(violation(file, "unpinned-container-image", `job "${jobId}" container image ${JSON.stringify(image ?? null)} must be pinned by an @sha256:<64 hex> digest`));
+      }
+    }
+    for (const [name, service] of Object.entries(isMapping(job.services) ? job.services : {})) {
+      const image = isMapping(service) ? service.image : undefined;
+      if (unpinned(image)) {
+        violations.push(violation(file, "unpinned-container-image", `job "${jobId}" service "${name}" image ${JSON.stringify(image ?? null)} must be pinned by an @sha256:<64 hex> digest`));
+      }
     }
   }
   return violations;
@@ -287,15 +360,27 @@ function checkPullRequestTarget(file, doc, entries) {
   const triggers = triggerNames(doc.on);
   if (!triggers.includes("pull_request_target") && !triggers.includes("workflow_run")) return [];
   const violations = [];
+  const privileged = "in a pull_request_target/workflow_run workflow";
   for (const { label, node } of entries) {
-    if (!isCheckout(node)) continue;
-    const ref = String(node.with?.ref ?? "");
-    const repository = String(node.with?.repository ?? "");
-    if (PR_HEAD_REF.test(normalizeExpression(ref))) {
-      violations.push(violation(file, "pull-request-target-checkout", `${label} checks out the PR-controlled ref "${ref}" in a pull_request_target/workflow_run workflow`));
+    if (isCheckout(node)) {
+      const ref = String(node.with?.ref ?? "");
+      const repository = String(node.with?.repository ?? "");
+      if (PR_HEAD_REF.test(normalizeExpression(ref))) {
+        violations.push(violation(file, "pull-request-target-checkout", `${label} checks out the PR-controlled ref "${ref}" ${privileged}`));
+      }
+      if (PR_HEAD_REPOSITORY.test(normalizeExpression(repository))) {
+        violations.push(violation(file, "pull-request-target-checkout", `${label} checks out the PR head repository "${repository}" ${privileged}`));
+      }
+      for (const [what, value] of [["ref", ref], ["repository", repository]]) {
+        if (expressionsIn(value).some((expression) => matchesAny([DERIVED_CONTEXT], expression))) {
+          violations.push(violation(file, "pull-request-target-checkout", `${label} takes the ${what} "${value}" from an env/steps/needs value, which cannot be proven not to be PR-controlled ${privileged}`));
+        }
+      }
     }
-    if (PR_HEAD_REPOSITORY.test(normalizeExpression(repository))) {
-      violations.push(violation(file, "pull-request-target-checkout", `${label} checks out the PR head repository "${repository}" in a pull_request_target/workflow_run workflow`));
+    for (const line of typeof node.run === "string" ? logicalLines(node.run) : []) {
+      if (GH_PR_CHECKOUT.test(line) || (GIT_PR_COMMAND.test(line) && PR_HEAD_REF.test(normalizeExpression(line)))) {
+        violations.push(violation(file, "pull-request-target-checkout", `${label} fetches or checks out a PR head ${privileged}: ${line.trim()}`));
+      }
     }
   }
   return violations;
@@ -338,6 +423,7 @@ export function checkWorkflow(file, text) {
     ...checkSteps(file, document, entries),
     ...checkPermissions(file, doc),
     ...checkRunners(file, doc),
+    ...checkContainerImages(file, doc),
     ...checkSecretsInherit(file, doc),
     ...checkPullRequestTarget(file, doc, entries.filter((entry) => !entry.isJob)),
     ...checkActionlintTriggers(file, doc),
@@ -385,8 +471,11 @@ function normalizeOwnedPath(pattern) {
 export function checkCodeowners(text, file = ".github/CODEOWNERS") {
   const rules = text
     .split(/\r?\n/)
+    // A comment line yields a pattern starting with "#", which can never be "*" or
+    // a critical path, so it needs no special case. A trailing comment is cut so
+    // its words are never read as owners; a stray line break inside it keeps the
+    // whole line (and so fails closed) because "." does not cross it.
     .map((line) => line.replace(/\s+#.*$/, "").trim())
-    .filter((line) => line !== "" && !line.startsWith("#"))
     .map((line) => line.split(/\s+/))
     .map(([pattern, ...owners]) => ({ pattern, owned: owners.length > 0 && owners.every((owner) => CODEOWNER.test(owner)) }));
   const violations = [];

@@ -241,6 +241,20 @@ describe("checkRepository: composite actions", () => {
     assert.deepEqual(violations.map((v) => `${v.file}:${v.rule}`), ["actions/a/b/c/action.yaml:missing-shell"]);
   });
 
+  it("ignores files that merely look like action files", () => {
+    const dir = makeTempDir("actions-lookalike");
+    for (const rel of ["actions/x/notaction.yml", "actions/x/action.yml.bak", "actions/x/my-action.yaml", "actions/x/action.json", "actions/notaction.yml"]) {
+      writeRepoFile(dir, rel, "x");
+    }
+    assert.deepEqual(listActionFiles(dir), []);
+  });
+
+  it("finds action.yml and action.yaml at any depth", () => {
+    const dir = makeTempDir("actions-found");
+    for (const rel of ["actions/action.yml", "actions/a/action.yaml", "actions/a/b/action.yml"]) writeRepoFile(dir, rel, "x");
+    assert.deepEqual(listActionFiles(dir), ["actions/a/action.yaml", "actions/a/b/action.yml", "actions/action.yml"]);
+  });
+
   it("lists action files sorted by path", () => {
     const dir = makeTempDir("actions-list");
     writeRepoFile(dir, "actions/z/action.yml", "x");
@@ -410,6 +424,9 @@ describe("checkCodeowners", () => {
     ["a longer directory name sharing the prefix", ".github-extra/** @a", ".github"],
     ["a commented-out critical line", "# .github/** @a", ".github"],
     ["a nested path below the critical directory", "docs/.github/** @a", ".github"],
+    ["a name split by a slash that joins to infra", "in/fra @a", "infra"],
+    ["a name split by a slash that joins to .github", ".gi/thub @a", ".github"],
+    ["a name split by a slash that joins to actions", "act/ions @a", "actions"],
   ];
   for (const [name, line, path_] of notCovering) {
     it(`does not accept ${name}`, () => {
@@ -423,6 +440,17 @@ describe("checkCodeowners", () => {
   it("reports every missing critical path", () => {
     assert.deepEqual(rules(checkCodeowners(owners("* @a"))), ["codeowners-critical-path", "codeowners-critical-path", "codeowners-critical-path"]);
   });
+
+  const failClosed = [
+    ["a carriage return after a comment", "* @a # c\r@b"],
+    ["a line separator (U+2028) after a comment", "* @a # c\u2028@b"],
+    ["a paragraph separator (U+2029) after a comment", "* @a # c\u2029@b"],
+  ];
+  for (const [name, line] of failClosed) {
+    it(`fails closed on ${name}: the text after the comment never becomes an owner`, () => {
+      assert.deepEqual(rules(checkCodeowners(owners(line, ...critical))), ["codeowners-default"]);
+    });
+  }
 
   it("accepts CRLF line endings", () => {
     assert.deepEqual(checkCodeowners(["* @a", ...critical].join("\r\n")), []);

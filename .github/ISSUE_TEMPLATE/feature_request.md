@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Propose a script, action, or gate for the kit
+about: Propose a script, a planned composite action, or a gate for the kit
 title: '[FEATURE] '
 labels: 'enhancement'
 assignees: ''
@@ -12,7 +12,7 @@ Which repeated manual step or gap does this remove, and for which caller reposit
 
 ## Proposed solution
 
-What the script, composite action, or workflow does: inputs, outputs, failure behavior.
+What the script, planned composite action (none exist yet), or workflow does: inputs, outputs, failure behavior.
 
 ## Alternatives considered
 

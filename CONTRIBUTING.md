@@ -21,16 +21,26 @@ This repository holds shared release and merge-gate automation that other reposi
 
 ### Enforced by `npm run check:workflows` (fails CI)
 
-The complete list, with the exact behavior, is in the README section "What the workflow policy enforces". In short, for every workflow (and every composite `actions/**/action.yml`):
+The complete list, with the exact behavior, is in the README section "What the workflow policy enforces". In short.
 
-- every `uses:` pinned to a full 40-hex commit SHA with a trailing `# vX.Y.Z` comment (resolve a tag with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` and dereference annotated tags),
+Workflows **and** composite actions (`actions/**/action.yml`) get the step rules:
+
+- every `uses:` pinned to a full 40-hex commit SHA with a trailing `# vX.Y.Z` comment on the same line (resolve a tag with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` and dereference annotated tags),
 - `shell: bash` on every `run:` step,
+- no `${{ github.event.* }}`, `github.head_ref`, `github.ref_name`, `github.ref`, `github.actor`, `inputs.*`, `env.*`, `steps.*.outputs.*`, `needs.*.outputs.*` or bare `github` expression inside a `run:` script or `with.script`; pass the value through the step's own `env:` and read it as `"$VAR"` (`matrix.*` and `steps.*.outcome` / `needs.*.result` are fine),
+- `persist-credentials: false` on every `actions/checkout`,
+- `curl` with `--proto '=https'` and `--tlsv1.2`.
+
+Workflows **only** get the job rules:
+
 - permissions declared; no write scope at the workflow top level; no `write-all`,
-- no `${{ github.event.* }}`, `github.head_ref`, `github.ref_name`, `github.ref`, `github.actor`, `inputs.*` or bare `github` expression inside a `run:` script or `with.script`; pass it through `env:`,
-- `persist-credentials: false` on every `actions/checkout`; no checkout of PR-controlled code in a `pull_request_target` or `workflow_run` workflow,
-- GitHub-hosted runner labels only; no `secrets: inherit`,
-- `curl` with `--proto '=https'` and `--tlsv1.2`,
-- `actionlint.yml` has no `paths` filter, so the required check always reports,
+- GitHub-hosted runner labels only (a `${{ matrix.x }}` runner is resolved against the literal matrix values); no `secrets: inherit`,
+- container and service images pinned by `@sha256:` digest,
+- no checkout, `gh pr checkout` or PR-ref `git fetch`/`checkout` of PR-controlled code in a `pull_request_target` or `workflow_run` workflow,
+- `actionlint.yml` has no `paths` filter, so the required check always reports.
+
+Repository files:
+
 - gitleaks hygiene: no `.gitleaksignore`, no inline allow marker, `.gitleaks-baseline.json` stays `[]` unless the owner approves a baseline change, `.gitleaks.toml` keeps `useDefault = true`.
 
 ### Convention, reviewed manually (not machine-checked)
@@ -64,7 +74,7 @@ Update the docs in the same PR as the code: README, this file, `scripts/security
 
 ## Python
 
-The `ci/` modules are python 3, standard library only (no dependencies, no virtualenv). They are an explicit exception to the house rule that python runs through `uv`: they are copied unchanged from the sibling repositories, run on the GitHub-hosted runner's system `python3`, and have nothing to install. If a dependency is ever added, switch them to `uv` and add the `pip`/`uv` dependabot ecosystem in the same change.
+The `ci/` modules are python 3, standard library only (no dependencies, no virtualenv). They are an explicit exception to the house rule that python runs through `uv`: they are copied from the sibling repositories with the changes listed in NOTICE, run on the GitHub-hosted runner's system `python3`, and have nothing to install. If a dependency is ever added, switch them to `uv` and add the `pip`/`uv` dependabot ecosystem in the same change.
 
 ## Dependencies
 

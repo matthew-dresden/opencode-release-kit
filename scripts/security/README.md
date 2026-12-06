@@ -12,7 +12,7 @@ Enforces the house rule: no secret-shaped material (real, test, or synthetic) in
    - these hook tests (`npm run test:hooks`).
 
    Marking it a required status check in branch protection is an owner setting.
-3. **GitHub side**: secret scanning and push protection are enabled on the repository (owner setting).
+3. **GitHub side**: secret scanning and push protection are repository settings the owner configures; they are not files here and no check in this repository verifies them.
 
 `scan-history.sh` is the single shared command. It needs gitleaks on PATH and `.gitleaks-baseline.json` at the repo root; it fails fast (no scan) if either is missing. It runs `gitleaks detect --redact --verbose --baseline-path .gitleaks-baseline.json` over the whole history.
 

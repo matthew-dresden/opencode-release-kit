@@ -8,11 +8,12 @@ repository; "sibling" paths are in the named repository):
 
 - LICENSE: the Apache-2.0 text, byte-identical in the sibling repositories.
 - ci/validate_pr_title.py: opencode-model-profiles ci/validate_pr_title.py
-  (byte-identical in all eight siblings), unchanged except the provenance note
-  in the docstring.
+  (byte-identical in the seven siblings that have a ci/ package), unchanged
+  except the provenance note in the docstring.
 - ci/check_version_immutability.py: opencode-model-profiles
-  ci/check_version_immutability.py (byte-identical in all eight siblings); this
-  repository adds a guard that rejects a base ref starting with "-".
+  ci/check_version_immutability.py (byte-identical in the seven siblings that
+  have a ci/ package); this repository adds a guard that rejects a base ref
+  starting with "-" and removes the unreachable "---" header-line guard.
 - ci/constants.py: the subset of opencode-model-profiles ci/constants.py used by
   the two modules above (the unused release-pipeline constants were removed; the
   release unit re-adds what it needs, with tests). ci/__init__.py: docstring.

@@ -1,11 +1,12 @@
 """Check that version fields are not manually modified.
 
 Provenance: copied from ci/check_version_immutability.py of
-github.com/matthew-dresden/opencode-model-profiles (byte-identical in all eight
-sibling plugin repositories), adapted from the prose-style release pipeline: the
-version-bearing file is package.json instead of pyproject.toml/SKILL.md. The only
-change made in this repository: a base ref starting with "-" is rejected, so it
-can never be parsed by git as an option.
+github.com/matthew-dresden/opencode-model-profiles (byte-identical in the seven
+sibling plugin repositories that have a ci/ package; opencode-anthropic-multi-account
+has none), adapted from the prose-style release pipeline: the version-bearing file
+is package.json instead of pyproject.toml/SKILL.md. Changes made in this
+repository: a base ref starting with "-" is rejected, so it can never be parsed
+by git as an option, and the unreachable "---" header-line guard was removed.
 
 The package.json "version" field is managed exclusively by the release
 pipeline. Manual edits to it must be rejected in CI.
@@ -70,9 +71,8 @@ def get_removed_version_lines(base_ref: str) -> list[str]:
 
     removed = []
     for line in result.stdout.splitlines():
-        if line.startswith("-") and not line.startswith("---"):
-            if VERSION_LINE_PATTERN.search(line[1:]):
-                removed.append(line)
+        if line.startswith("-") and VERSION_LINE_PATTERN.search(line[1:]):
+            removed.append(line)
     return removed
 
 
