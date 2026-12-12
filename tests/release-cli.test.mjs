@@ -9,7 +9,7 @@ import { after, describe, it } from "node:test";
 
 import { join } from "node:path";
 
-import { cleanupScratch, makeTempDir, writeRepoFile } from "./helpers/fixtures.mjs";
+import { REPO_ROOT, cleanupScratch, makeTempDir, writeRepoFile } from "./helpers/fixtures.mjs";
 
 after(cleanupScratch);
 
@@ -72,6 +72,34 @@ describe("the release-notes CLI (release-notes.mjs)", () => {
   });
 });
 
+describe("the verdict-gate CLI (actions/verdict-gate/verdict-gate.mjs - the entry point the composite action runs)", () => {
+  const runGate = (envOverrides = {}) => {
+    const env = { ...process.env, GITHUB_TOKEN: "", ...envOverrides };
+    return spawnSync(process.execPath, [join(REPO_ROOT, "actions", "verdict-gate", "verdict-gate.mjs")], { encoding: "utf8", env });
+  };
+
+  it("refuses typed, exit 1, nothing on stdout when VG_MARKER is empty (the isMain wiring is live: the script runs, the gate is reachable, the refusal is the documented shape)", () => {
+    const result = runGate({ VG_REPO: "o/r", VG_PR_NUMBER: "7", VG_MARKER: "", VG_WRITER: "w", VG_REQUIRED_CHECKS: "test", VG_TOKEN: "t" });
+    assert.equal(result.status, 1, `the empty marker must exit 1; stderr: ${result.stderr}`);
+    assert.equal(result.stdout, "", "a refusal prints nothing on stdout");
+    assert.match(result.stderr, /^verdict-gate inputs: /);
+    assert.match(result.stderr, /; remediation=/);
+  });
+
+  it("refuses typed, exit 1 when the required-check list is empty after parsing (a gate without required checks would pass on green CI alone)", () => {
+    const result = runGate({ VG_REPO: "o/r", VG_PR_NUMBER: "7", VG_MARKER: "m", VG_WRITER: "w", VG_REQUIRED_CHECKS: " ,", VG_TOKEN: "t" });
+    assert.equal(result.status, 1, `stderr: ${result.stderr}`);
+    assert.match(result.stderr, /^verdict-gate required-checks: /);
+  });
+
+  it("refuses typed, exit 1 when no token is configured (the empty value is refused before any fetch, never sent anywhere)", () => {
+    const result = runGate({ VG_REPO: "o/r", VG_PR_NUMBER: "7", VG_MARKER: "m", VG_WRITER: "w", VG_REQUIRED_CHECKS: "test", VG_TOKEN: "", GITHUB_TOKEN: "" });
+    assert.equal(result.status, 1, `stderr: ${result.stderr}`);
+    assert.match(result.stderr, /^verdict-gate inputs: /);
+    assert.match(result.stderr, /token/);
+  });
+});
+
 describe("the tag-release CLI (tag-release.mjs)", () => {
   it("dry-run validates the shape without touching the network", () => {
     const result = run(TAG, ["--repo", "o/r", "--tag", "v1.3.0", "--sha", "a".repeat(40)]);
@@ -89,7 +117,7 @@ describe("the tag-release CLI (tag-release.mjs)", () => {
     }
   });
 
-  it("refuses --execute without a token typed, exit 1, and still without network writes on an invalid shape", () => {
+  it("refuses --execute without a token typed, exit 1 (a valid shape, so this row proves the token check and nothing else fires)", () => {
     const result = run(TAG, ["--repo", "o/r", "--tag", "v1.3.0", "--sha", "a".repeat(40), "--execute"]);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /^tag-release /);

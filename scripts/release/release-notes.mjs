@@ -20,26 +20,25 @@
 // The pure core is data in, data out: entries, versions and dates are
 // inputs (no clock reads, no I/O, no console). The loader is the one I/O
 // edge: it lists the merged pull requests closed strictly after a release
-// tag's commit date through the GitHub REST API, walking pull pages until an
-// empty (or non-list) page, capped at MAX_PAGES pages - hitting the cap with
-// a full last page is a typed refusal, never a silent truncation. The fetch
-// implementation is an injectable seam; the default is global fetch (node >=
-// 20).
+// tag's commit date through the GitHub REST API, walking pull pages with the
+// one shared page-walk (scripts/release/github-api.mjs: stop at a short or
+// empty page, typed refusal at the cap - a listing that never ends is never
+// truncated silently). The fetch implementation is an injectable seam; the
+// default is global fetch (node >= 20). github.com only (the API base is
+// not configurable; a GitHub Enterprise caller is a reviewed change).
 //
 // Typed errors follow the house format
 // "release-notes <component>: <problem>; input=<input>; remediation=<remediation>".
 // Components: version-parse (rebranded from the shared parser), date,
 // tag-ref, commit, api, pulls.
 
-import { parseConventionalCommit, parseVersion } from "./conventional-commit.mjs"
-
 import { pathToFileURL } from "node:url"
+
+import { ghHeaders, walkPages } from "./github-api.mjs"
+import { parseConventionalCommit, parseVersion } from "./conventional-commit.mjs"
 
 const SECTIONS = ["Breaking Changes", "Added", "Fixed", "Maintenance"]
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
-const API_VERSION = "2022-11-28"
-const PER_PAGE = 100
-const MAX_PAGES = 10
 const API_ROOT = "https://api.github.com"
 
 class NotesError extends Error {
@@ -109,11 +108,58 @@ export function prependChangelog(existing, block) {
   return `# Changelog\n\n${block}\n\n${text.replace(/^\n+/, "")}`
 }
 
-const ghHeaders = (token) => ({
-  Authorization: `Bearer ${token}`,
-  Accept: "application/vnd.github+json",
-  "X-GitHub-Api-Version": API_VERSION,
-})
+// fetchMergedPullRequests - the merged pull requests of `repo` whose
+// merged_at is strictly after the commit date of `sinceTag`, in API order,
+// through the injected fetch. The tag must exist and name a commit sha (a
+// missing or odd tag is a typed refusal: notes since a tag that never
+// existed are a caller bug).
+export async function fetchMergedPullRequests({ repo, sinceTag, token, fetchImpl = globalThis.fetch }) {
+  if (typeof fetchImpl !== "function") {
+    throw new NotesError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
+  }
+  const get = async (path, what) => {
+    let response
+    try {
+      response = await fetchImpl(`${API_ROOT}/repos/${repo}${path}`, { headers: ghHeaders(token) })
+    } catch (error) {
+      throw new NotesError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
+    }
+    let body
+    try {
+      body = await response.json()
+    } catch (error) {
+      throw new NotesError("api", `the ${what} request answered ${response.status} with an unparseable body (${error.message})`, path, "check the network and the token, then re-run")
+    }
+    if (!response.ok) {
+      throw new NotesError("api", `the ${what} request answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository, the tag and the token scopes, then re-run")
+    }
+    return body
+  }
+  let ref
+  try {
+    ref = await get(`/git/ref/tags/${sinceTag}`, "tag-ref")
+  } catch (error) {
+    throw new NotesError("tag-ref", `the tag ref lookup failed (${error.message.replace(/^release-notes api: /, "")})`, sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
+  }
+  const sha = ref?.object?.sha
+  if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) {
+    throw new NotesError("tag-ref", "the tag ref does not name a commit sha", sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
+  }
+  const commit = await get(`/commits/${sha}`, "commit")
+  const sinceDate = commit?.commit?.committer?.date
+  if (typeof sinceDate !== "string") {
+    throw new NotesError("commit", "the tag commit carries no committer date", sinceTag, "the tag must point at a real commit of this repository")
+  }
+  const entries = await walkPages({
+    get: (path) => get(`/pulls${path}`, "pulls"),
+    firstPath: "?state=closed&sort=created&direction=desc",
+    what: "pull",
+    makeError: (component, problem, remediation) => new NotesError(component, problem, repo, remediation),
+  })
+  return entries
+    .filter((entry) => entry?.merged_at !== null && entry?.merged_at !== undefined && entry.merged_at > sinceDate)
+    .map((entry) => ({ number: entry.number, title: entry.title }))
+}
 
 // the CLI: notes from a PR-list JSON file ([{ number, title }]) plus an
 // explicit version and date (the pure core never reads a clock or the
@@ -138,59 +184,7 @@ if (isMain) {
       console.log(`release-notes: OK (${changelog} carries the new block on top)`)
     }
   } catch (error) {
-    console.error(error instanceof NotesError ? error.message : `release-notes input: ${error.message}; input=(see --help in the README); remediation=pass --prs-file, --version and --date`)
+    console.error(error instanceof NotesError ? error.message : `release-notes input: ${error.message}; input=(see the README usage section); remediation=pass --prs-file, --version and --date`)
     process.exit(1)
   }
-}
-
-// fetchMergedPullRequests - the merged pull requests of `repo` whose
-// merged_at is strictly after the commit date of `sinceTag`, in API order,
-// through the injected fetch. The tag must exist and name a commit sha (a
-// missing or odd tag is a typed refusal: notes since a tag that never
-// existed are a caller bug).
-export async function fetchMergedPullRequests({ repo, sinceTag, token, fetchImpl = globalThis.fetch }) {
-  if (typeof fetchImpl !== "function") {
-    throw new NotesError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
-  }
-  const get = async (path, what) => {
-    let response
-    try {
-      response = await fetchImpl(`${API_ROOT}/repos/${repo}${path}`, { headers: ghHeaders(token) })
-    } catch (error) {
-      throw new NotesError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
-    }
-    if (!response.ok) {
-      throw new NotesError("api", `the ${what} request answered ${response.status}`, path, "check the repository, the tag and the token scopes, then re-run")
-    }
-    return response.json()
-  }
-  let ref
-  try {
-    ref = await get(`/git/ref/tags/${sinceTag}`, "tag-ref")
-  } catch (error) {
-    throw new NotesError("tag-ref", `the tag ref lookup failed (${error.message.replace(/^release-notes api: /, "")})`, sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
-  }
-  const sha = ref?.object?.sha
-  if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) {
-    throw new NotesError("tag-ref", "the tag ref does not name a commit sha", sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
-  }
-  const commit = await get(`/commits/${sha}`, "commit")
-  const sinceDate = commit?.commit?.committer?.date
-  if (typeof sinceDate !== "string") {
-    throw new NotesError("commit", "the tag commit carries no committer date", sinceTag, "the tag must point at a real commit of this repository")
-  }
-  const merged = []
-  for (let page = 1; ; page += 1) {
-    const body = await get(`/pulls?state=closed&per_page=${PER_PAGE}&page=${page}&sort=created&direction=desc`, "pulls")
-    if (!Array.isArray(body) || body.length === 0) break
-    for (const entry of body) {
-      if (entry?.merged_at !== null && entry?.merged_at !== undefined && entry.merged_at > sinceDate) {
-        merged.push({ number: entry.number, title: entry.title })
-      }
-    }
-    if (page === MAX_PAGES) {
-      throw new NotesError("pulls", `the pull listing did not end within ${MAX_PAGES} pages`, repo, "narrow the since tag (the release cadence outran the walk cap); never truncate the notes silently")
-    }
-  }
-  return merged
 }

@@ -34,7 +34,7 @@ export const TAG_PREFIX_PATTERN = /^[A-Za-z0-9./-]*v(0|[1-9]\d*)\.(0|[1-9]\d*)\.
 
 const checkTag = (tag) => {
   if (typeof tag !== "string" || TAG_PREFIX_PATTERN.test(tag) === false) {
-    throw new TagReleaseError("tag-parse", "the tag is not <prefix>vMAJOR.MINOR.PATCH (strict semver, no leading zeros, no suffix)", String(tag), "plan the tag with scripts/release/conventional-commit.mjs planFromTitle (or scripts/release/release-plan.mjs), never by hand")
+    throw new TagReleaseError("tag-parse", "the tag is not <prefix>vMAJOR.MINOR.PATCH (strict semver, no leading zeros, no suffix)", String(tag), "plan the tag with scripts/release/conventional-commit.mjs planFromTitle (or its CLI: --title/--current-version/--tag-prefix), never by hand")
   }
   return tag
 }
@@ -46,8 +46,9 @@ const checkSha = (sha) => {
   return sha
 }
 
-// tagExists - whether a ref already exists at the given commit sha (null
-// means the ref does not exist).
+// tagExists - whether the tag ref already exists (an existingRefSha other
+// than null/undefined means it does). Pure shape check over the value the
+// executor reads from the refs API.
 export function tagExists(existingRefSha, tag) {
   checkTag(tag)
   return existingRefSha !== null && existingRefSha !== undefined

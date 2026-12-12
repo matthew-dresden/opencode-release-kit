@@ -41,14 +41,17 @@ describe("the OIDC-to-SSM role template", () => {
     assert.deepEqual(subject, { "Fn::Split": [",", { Ref: "RepositorySubPatterns" }] });
     const defaults = template.Parameters.RepositorySubPatterns.Default.split(",");
     for (const pattern of defaults) assert.match(pattern, /^repo:[^:]+:.+$/, pattern);
+    for (const pattern of defaults) assert.ok(!/\*$/.test(pattern.trim()), `no default subject pattern may end in a bare wildcard (got ${pattern})`);
   });
 
-  it("grants only the read-parameter actions on the declared parameter path, with no wildcard action", () => {
+  it("grants only the read-parameter actions on the declared parameter path and its children, with no wildcard action and no prefix-boundary leak", () => {
     assert.ok(rolePolicy, "the read-release-kit-parameters policy exists");
     const statement = rolePolicy.PolicyDocument.Statement[0];
     assert.deepEqual(statement.Effect, "Allow");
     assert.deepEqual(statement.Action, ["ssm:GetParameter", "ssm:GetParameters"], "no other action, no wildcard");
-    assert.deepEqual(statement.Resource, { "Fn::Sub": "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmParameterPath}*" });
+    const pathParameter = { "Fn::Sub": "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmParameterPath}" };
+    const childrenParameter = { "Fn::Sub": "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmParameterPath}/*" };
+    assert.deepEqual(statement.Resource, [pathParameter, childrenParameter], "the grant is the declared path and its subtree only - the bare prefix with a trailing * would leak sibling paths like /opencode-release-kit-other");
   });
 
   it("does not grant any write or secret-putting capability anywhere", () => {

@@ -11,8 +11,9 @@
 // Pure: strings in, structured results out. No I/O, no git, no clock, no
 // network, no sleeps. Typed errors follow the house format
 // "release-plan <component>: <problem>; input=<input>; remediation=<remediation>".
-// Every component name is one of: title, version-parse, bump, tag-prefix,
-// date.
+// Every component name is one of: title, version-parse, bump, tag-prefix.
+// The echoed input of a title refusal is the collapsed single-line form of
+// the title (a multi-line title must never shape a multi-line log line).
 
 import { pathToFileURL } from "node:url"
 
@@ -45,7 +46,7 @@ const VERSION_COMPONENT = /^\d+$/
 export const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
 const invalidTitle = (title) =>
-  new ReleasePlanError("title", "the PR title is not a conventional-commit title", String(title), "use type(scope)!: description; the accepted types and the bump ranking are in CONTRIBUTING.md")
+  new ReleasePlanError("title", "the PR title is not a conventional-commit title", String(title ?? "").split("\n")[0].replace(/\s+/g, " ").slice(0, 200), "use type(scope)!: description; the accepted types and the bump ranking are in CONTRIBUTING.md")
 
 // parseConventionalCommit - the structured parse of one PR title (the first
 // line only, like the python validator). Returns

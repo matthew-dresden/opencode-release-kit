@@ -123,6 +123,24 @@ describe("the green path: marker by the declared writer attesting the current he
     assert.equal(result.attestedSha, shaHead);
   });
 
+  it("refuses the walk cap loudly: a comment listing that never ends within ten full pages is a typed refusal, never a silent truncation", async () => {
+    const fullCommentPage = Array.from({ length: 100 }, (_, index) => ({ user: { login: "reviewer" }, body: `comment ${index}` }));
+    const sha = "d".repeat(40);
+    const fetchImpl = async (url) => {
+      const path = String(url);
+      if (path.includes("/pulls/")) return { ok: true, status: 200, json: async () => ({ state: "open", merged_at: null, head: { sha } }) };
+      return { ok: true, status: 200, json: async () => fullCommentPage };
+    };
+    await assert.rejects(
+      () => runVerdictGate({ repo: "o/r", pr: 7, marker: MARKER, writer: WRITER, requiredChecks: ["test"], token: "t", fetchImpl }),
+      (error) => {
+        assert.match(error.message, /verdict-gate api:.*10 pages/);
+        assert.match(error.message, /; input=/, "the house format carries the safe input segment");
+        return true;
+      },
+    );
+  });
+
   it("accepts the marker when the head sha appears anywhere in the comment body (prose around it is fine)", async () => {
     const { result } = await pass({ comments: [[`${MARKER}\n\nPanel verdict for head ${shaHead} (round 2): approved.`]] });
     assert.equal(result.attestedSha, shaHead);

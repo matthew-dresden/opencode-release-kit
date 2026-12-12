@@ -112,20 +112,19 @@ describe("fetchMergedPullRequests (the injected-fetch loader)", () => {
     return { calls, fetchImpl };
   };
 
-  it("lists merged pull requests closed strictly after the since tag's commit date, paginated", async () => {
+  it("lists merged pull requests closed strictly after the since tag's commit date, paginated (a full page continues, a short page ends the walk)", async () => {
+    const filler = (n) => ({ number: 1000 + n, title: `feat: filler ${n}`, state: "closed", merged_at: null });
     const { calls, fetchImpl } = stubFetch([
       { object: { sha } }, // git/ref/tags/v1.2.3
       { commit: { committer: { date: "2026-11-25T00:00:00Z" } } }, // the tag commit
-      [{ number: 2, title: "feat: newer", state: "closed", merged_at: "2026-12-01T00:00:00Z" }],
-      [{ number: 3, title: "docs: after", state: "closed", merged_at: "2026-12-02T00:00:00Z" }],
-      [], // the empty page ends pagination
+      [...Array.from({ length: 99 }, (_, n) => filler(n)), { number: 2, title: "feat: newer", state: "closed", merged_at: "2026-12-01T00:00:00Z" }],
+      [{ number: 3, title: "docs: after", state: "closed", merged_at: "2026-12-02T00:00:00Z" }], // the short page ends the walk
     ]);
     const merged = await fetchMergedPullRequests({ repo: "matthew-dresden/opencode-release-kit", sinceTag: "v1.2.3", token: "token-123", fetchImpl });
     assert.equal(calls[0].includes("/git/ref/tags/v1.2.3"), true, calls[0]);
     assert.equal(calls[1].includes(`/commits/${sha}`), true, calls[1]);
-    assert.equal(calls[0].includes("Authorization") , false, "the fetch impl builds no auth header (the module does)");
     assert.ok(calls.slice(2).every((call) => call.includes("/pulls?")), calls.join("|"));
-    assert.deepEqual(merged.map((entry) => entry.number), [2, 3], "the PR merged before the tag date is excluded");
+    assert.deepEqual(merged.map((entry) => entry.number), [2, 3], "unmerged fillers and the PR merged before the tag date are excluded");
     assert.deepEqual(merged.map((entry) => entry.title), ["feat: newer", "docs: after"]);
   });
 
@@ -176,22 +175,38 @@ describe("fetchMergedPullRequests (the injected-fetch loader)", () => {
     assert.deepEqual(merged, []);
   });
 
-  it("refuses the page-walk cap loudly (a listing that never ends is never truncated silently)", async () => {
-    let calls = 0;
-    const merged = await fetchMergedPullRequests({
+  it("refuses the page-walk cap loudly: nine full pages and a full tenth page is a typed refusal (never a silent truncation), while a short tenth page succeeds", async () => {
+    const fullPage = () => Array.from({ length: 100 }, (_, n) => ({ number: n, title: "feat: one more", state: "closed", merged_at: "2026-12-01T00:00:00Z" }));
+    const routed = (pages) => {
+      let call = 0;
+      return async (url) => {
+        call += 1;
+        const body = pages[Math.min(call - 1, pages.length - 1)];
+        return { ok: true, status: 200, json: async () => body };
+      };
+    };
+    const capHit = await fetchMergedPullRequests({
       repo: "o/r", sinceTag: "v1.2.3", token: "t",
-      fetchImpl: async (url) => {
-        calls += 1;
-        if (calls === 1) return { ok: true, status: 200, json: async () => ({ object: { sha } }) };
-        if (calls === 2) return { ok: true, status: 200, json: async () => ({ commit: { committer: { date: "2026-11-25T00:00:00Z" } } }) };
-        return { ok: true, status: 200, json: async () => [{ number: calls, title: "feat: one more", state: "closed", merged_at: "2026-12-01T00:00:00Z" }] };
-      },
+      fetchImpl: routed([
+        { object: { sha } },
+        { commit: { committer: { date: "2026-11-25T00:00:00Z" } } },
+        fullPage(), // every pull page is full: the walk reaches the cap
+      ]),
     }).then(
-      () => {
-        throw new Error("the cap must refuse, not pass");
-      },
-      (error) => error,
+      () => ({ refused: false }),
+      (error) => ({ refused: true, error }),
     );
-    assert.match(merged.message, /release-notes pulls:.*10 pages/);
+    assert.equal(capHit.refused, true, "the cap must refuse, not pass");
+    assert.match(capHit.error.message, /release-notes api:.*10 pages/);
+    const shortTenth = await fetchMergedPullRequests({
+      repo: "o/r", sinceTag: "v1.2.3", token: "t",
+      fetchImpl: routed([
+        { object: { sha } },
+        { commit: { committer: { date: "2026-11-25T00:00:00Z" } } },
+        ...Array.from({ length: 9 }, () => fullPage()),
+        [{ number: 3, title: "docs: last page is short", state: "closed", merged_at: "2026-12-02T00:00:00Z" }],
+      ]),
+    });
+    assert.ok(shortTenth.some((entry) => entry.number === 3), "a listing that ends on the tenth page walks to the end without the cap refusal");
   });
 });

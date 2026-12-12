@@ -12,9 +12,13 @@
 // login is not a verdict; it only feeds the refusal's diagnostic.
 //
 // The GitHub API is an injectable fetch seam (default: global fetch, node >=
-// 20). Collection walks stop at a short or empty page. Typed errors follow
-// the house format
-// "verdict-gate <component>: <problem>; remediation=<remediation>".
+// 20). Collection walks use the one shared page-walk
+// (scripts/release/github-api.mjs: stop at a short or empty page, typed
+// refusal at the cap). Typed errors follow the house format
+// "verdict-gate <component>: <problem>; input=<safe input>; remediation=<remediation>"
+// - the input segment carries only safe values (the PR number, check names,
+// logins, sha prefixes, the API path); the token is never echoed. The one
+// deliberate format deviation of the first draft (no input= at all) is gone.
 // Components: inputs, api, pr-state, no-verdict-marker, marker-head-mismatch,
 // check-missing, check-failed, check-pending, required-checks.
 //
@@ -26,17 +30,16 @@
 
 import { pathToFileURL } from "node:url"
 
-const API_ROOT = "https://api.github.com"
-const PER_PAGE = 100
-const MAX_PAGES = 10
-const SHA_PATTERN = /^[0-9a-f]{40}$/
-const API_VERSION = "2022-11-28"
+import { ghHeaders, walkPages } from "../../scripts/release/github-api.mjs"
 
-// Typed error: names the component and the remediation (no input echo: the
-// refusal quotes check names, logins and sha prefixes only, never tokens).
+const API_ROOT = "https://api.github.com"
+const SHA_PATTERN = /^[0-9a-f]{40}$/
+
+// Typed error: names the component, a SAFE input (never the token), and the
+// remediation.
 export class VerdictGateError extends Error {
-  constructor(component, problem, remediation) {
-    super(`verdict-gate ${component}: ${problem}; remediation=${remediation}`)
+  constructor(component, problem, input, remediation) {
+    super(`verdict-gate ${component}: ${problem}; input=${input}; remediation=${remediation}`)
     this.name = "VerdictGateError"
     this.component = component
   }
@@ -46,7 +49,8 @@ export class VerdictGateError extends Error {
 // whitespace-trimmed, empty entries dropped, duplicates deduplicated in
 // first-seen order. An empty result is a typed refusal (an empty gate would
 // pass on CI alone, which is exactly what the discipline forbids).
-export function parseRequiredChecks(input) {
+export function parseRequiredChecks(rawInput) {
+  const input = rawInput
   const seen = []
   for (const piece of String(input ?? "").split(/[\n,]/)) {
     const name = piece.trim()
@@ -54,7 +58,7 @@ export function parseRequiredChecks(input) {
     if (!seen.includes(name)) seen.push(name)
   }
   if (seen.length === 0) {
-    throw new VerdictGateError("required-checks", "the required-check list is empty after parsing", "pass the checks the branch ruleset requires (comma or newline separated); a gate without required checks would pass on green CI alone")
+    throw new VerdictGateError("required-checks", "the required-check list is empty after parsing", JSON.stringify(String(input ?? "")), "pass the checks the branch ruleset requires (comma or newline separated); a gate without required checks would pass on green CI alone")
   }
   return seen
 }
@@ -89,82 +93,72 @@ export function checkRequiredChecks(requiredChecks, checkRuns) {
   for (const name of requiredChecks) {
     const run = byName.get(name)
     if (run === undefined) {
-      throw new VerdictGateError("check-missing", `required check "${name}" has no check run on the attested head`, "confirm the check name matches the workflow's emitted check exactly (a matrix suffix is part of the name) and that the ruleset requires what this gate lists")
+      throw new VerdictGateError("check-missing", `required check "${name}" has no check run on the attested head`, name, "confirm the check name matches the workflow's emitted check exactly (a matrix suffix is part of the name) and that the ruleset requires what this gate lists")
     }
     if (run.status !== "completed") {
-      throw new VerdictGateError("check-pending", `required check "${name}" is still ${run.status} on the attested head`, "re-run the gate when the checks have concluded; a pending check is not a green check")
+      throw new VerdictGateError("check-pending", `required check "${name}" is still ${run.status} on the attested head`, name, "re-run the gate when the checks have concluded; a pending check is not a green check")
     }
     if (run.conclusion !== "success") {
-      throw new VerdictGateError("check-failed", `required check "${name}" concluded ${run.conclusion} on the attested head`, "the checks must be green before the verdict counts; fix or re-run the failing check")
+      throw new VerdictGateError("check-failed", `required check "${name}" concluded ${run.conclusion} on the attested head`, name, "the checks must be green before the verdict counts; fix or re-run the failing check")
     }
   }
   return [...requiredChecks]
-}
-
-// walkPages - the paginated GET: `pick` extracts the entry array from a
-// page's JSON (a bare array for comments, the envelope's check_runs for
-// check runs); pages until a short page (fewer than PER_PAGE entries: the
-// last page by GitHub's contract) or an empty page — capped at MAX_PAGES, a
-// typed refusal (a listing that never ends is never truncated silently).
-async function walkPages(get, firstPath, what, pick = (body) => body) {
-  const collected = []
-  for (let page = 1; ; page += 1) {
-    const body = await get(`${firstPath}${firstPath.includes("?") ? "&" : "?"}per_page=${PER_PAGE}&page=${page}`, what)
-    const entries = pick(body)
-    if (!Array.isArray(entries) || entries.length === 0) break
-    collected.push(...entries)
-    if (entries.length < PER_PAGE) break
-    if (page === MAX_PAGES) {
-      throw new VerdictGateError("api", `the ${what} listing did not end within ${MAX_PAGES} pages`, "the conversation or check list outran the walk cap; narrow the query or raise the cap in a reviewed change, never truncate")
-    }
-  }
-  return collected
 }
 
 // runVerdictGate - the gate. Returns { head, attestedSha, verifiedChecks };
 // every violation is a typed VerdictGateError thrown before any pass.
 export async function runVerdictGate({ repo, pr, marker, writer, requiredChecks, token, fetchImpl = globalThis.fetch }) {
   if (typeof fetchImpl !== "function") {
-    throw new VerdictGateError("api", "no fetch implementation is available", "run on node >= 20 (global fetch) or inject fetchImpl for tests")
+    throw new VerdictGateError("api", "no fetch implementation is available", String(repo), "run on node >= 20 (global fetch) or inject fetchImpl for tests")
   }
   if (typeof marker !== "string" || marker.trim() === "") {
-    throw new VerdictGateError("inputs", "the marker is empty", "pass the registered marker string the declared writer posts")
+    throw new VerdictGateError("inputs", "the marker is empty", "VG_MARKER", "pass the registered marker string the declared writer posts")
   }
   if (typeof writer !== "string" || writer.trim() === "") {
-    throw new VerdictGateError("inputs", "the declared writer is empty", "pass the one login whose verdict marker counts (typically the judge panel's GitHub App bot login)")
+    throw new VerdictGateError("inputs", "the declared writer is empty", "VG_WRITER", "pass the one login whose verdict marker counts (typically the judge panel's GitHub App bot login)")
   }
   if (!/^\d+$/.test(String(pr))) {
-    throw new VerdictGateError("inputs", "the pull request number is not a number", "pass the pull request number (in a pull_request workflow: github.event.pull_request.number through the step env)")
+    throw new VerdictGateError("inputs", "the pull request number is not a number", `VG_PR_NUMBER=${JSON.stringify(String(pr ?? ""))}`, "pass the pull request number (in a pull_request workflow: github.event.pull_request.number through the step env)")
   }
   if (typeof token !== "string" || token === "") {
-    throw new VerdictGateError("inputs", "the API token is empty", "pass a token with pull-request and checks read access (secrets.GITHUB_TOKEN or the app token)")
+    throw new VerdictGateError("inputs", "the API token is empty", "VG_TOKEN/GITHUB_TOKEN", "pass a token with pull-request and checks read access (secrets.GITHUB_TOKEN or the app token); the empty value is never echoed")
   }
   const checks = parseRequiredChecks(requiredChecks)
-  const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": API_VERSION }
+  const headers = ghHeaders(token)
   const get = async (path, what) => {
     let response
     try {
       response = await fetchImpl(`${API_ROOT}/repos/${repo}${path}`, { headers })
     } catch (error) {
-      throw new VerdictGateError("api", `the ${what} request failed (${error.message})`, "check the network and the token, then re-run")
+      throw new VerdictGateError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
     }
-    const body = await response.json().catch(() => ({}))
+    let body
+    try {
+      body = await response.json()
+    } catch (error) {
+      throw new VerdictGateError("api", `the ${what} request answered ${response.status} with an unparseable body (${error.message})`, path, "check the network and the token, then re-run")
+    }
     if (!response.ok) {
-      throw new VerdictGateError("api", `the ${what} request answered ${response.status} (${body.message ?? "no message"})`, "check the repository, the pull request number and the token scopes, then re-run")
+      throw new VerdictGateError("api", `the ${what} request answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository, the pull request number and the token scopes, then re-run")
     }
     return body
   }
 
   const pull = await get(`/pulls/${pr}`, "pull-request")
   if (pull?.state !== "open" || pull?.merged_at !== null) {
-    throw new VerdictGateError("pr-state", `the pull request is ${pull?.merged ? "merged" : pull?.state ?? "unknown"}, not open`, "the verdict gate guards an open pull request; a merged or closed one is past the gate")
+    throw new VerdictGateError("pr-state", `the pull request is ${pull?.merged ? "merged" : pull?.state ?? "unknown"}, not open`, String(pr), "the verdict gate guards an open pull request; a merged or closed one is past the gate")
   }
   const head = pull?.head?.sha
   if (typeof head !== "string" || !SHA_PATTERN.test(head)) {
-    throw new VerdictGateError("api", "the pull request answer carries no head sha", "check the repository and the pull request number, then re-run")
+    throw new VerdictGateError("api", "the pull request answer carries no head sha", String(pr), "check the repository and the pull request number, then re-run")
   }
 
-  const comments = await walkPages((path, what) => get(path, what), `/issues/${pr}/comments`, "comment")
+  const comments = await walkPages({
+    get: (path) => get(path, "comment"),
+    firstPath: `/issues/${pr}/comments`,
+    what: "comment",
+    makeError: (component, problem, input, remediation) => new VerdictGateError(component, problem, input, remediation),
+  })
   const undeclaredWriters = []
   for (const comment of comments) {
     if (typeof comment?.body === "string" && comment.body.includes(marker) && comment?.user?.login !== writer && !undeclaredWriters.includes(comment.user?.login)) {
@@ -174,14 +168,20 @@ export async function runVerdictGate({ repo, pr, marker, writer, requiredChecks,
   const markerComment = findVerdictMarker(comments, marker, writer)
   if (markerComment === null) {
     const seen = undeclaredWriters.length > 0 ? ` (marker comments by undeclared writer(s) ${undeclaredWriters.map((login) => JSON.stringify(login)).join(", ")} do not count)` : ""
-    throw new VerdictGateError("no-verdict-marker", `no comment by the declared writer ${JSON.stringify(writer)} carries the verdict marker${seen}`, "the judge panel posts the marker comment on the pull request from the declared writer identity; green CI alone never merges")
+    throw new VerdictGateError("no-verdict-marker", `no comment by the declared writer ${JSON.stringify(writer)} carries the verdict marker${seen}`, writer, "the judge panel posts the marker comment on the pull request from the declared writer identity; green CI alone never merges")
   }
   if (!markerComment.body.includes(head)) {
     const attested = shaMentions(markerComment.body)[0] ?? "none"
-    throw new VerdictGateError("marker-head-mismatch", `the latest verdict marker attests ${attested.slice(0, 12)}, not the current head ${head.slice(0, 12)} (the head moved after the verdict)`, "re-run the judge panel on the current head so it posts a fresh marker; a stale verdict never merges")
+    throw new VerdictGateError("marker-head-mismatch", `the latest verdict marker attests ${attested.slice(0, 12)}, not the current head ${head.slice(0, 12)} (the head moved after the verdict)`, attested.slice(0, 12), "re-run the judge panel on the current head so it posts a fresh marker; a stale verdict never merges")
   }
 
-  const checkRuns = await walkPages((path, what) => get(path, what), `/commits/${head}/check-runs`, "check", (body) => body?.check_runs)
+  const checkRuns = await walkPages({
+    get: (path) => get(path, "check"),
+    firstPath: `/commits/${head}/check-runs`,
+    what: "check",
+    pick: (body) => body?.check_runs,
+    makeError: (component, problem, input, remediation) => new VerdictGateError(component, problem, input, remediation),
+  })
   const verifiedChecks = checkRequiredChecks(checks, checkRuns)
   return { head, attestedSha: head, verifiedChecks }
 }

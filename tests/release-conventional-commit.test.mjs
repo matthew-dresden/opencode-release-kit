@@ -6,16 +6,23 @@
 // Every refusal is a typed one-liner:
 // "release-plan <component>: <problem>; input=<input>; remediation=<remediation>".
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   MAX_SAFE_COMPONENT,
+  MINOR_TYPES,
+  PATCH_TYPES,
   SEMVER_PATTERN,
   bumpVersion,
   parseConventionalCommit,
   parseVersion,
   planFromTitle,
 } from "../scripts/release/conventional-commit.mjs";
+
+const ROOT = dirname(fileURLToPath(import.meta.url));
 
 const typedError = (fn, component, input) =>
   assert.throws(fn, (error) => {
@@ -26,6 +33,19 @@ const typedError = (fn, component, input) =>
   });
 
 describe("parseConventionalCommit (the ci/validate_pr_title.py tables)", () => {
+  it("the tables do not drift from the python validator (ci/constants.py is read and compared)", () => {
+    const python = readFileSync(join(ROOT, "..", "ci", "constants.py"), "utf8");
+    const setFrom = (name) =>
+      new Set([...new RegExp(`${name} = frozenset\\(\\s*\\{([^}]*)\\}\\s*\\)`).exec(python)[1].matchAll(/"([a-z]+)"/g)].map((m) => m[1]));
+    const minorFromPython = setFrom("MINOR_TYPES");
+    const patchFromPython = setFrom("PATCH_TYPES");
+    const patternTypes = /r"\^\((feat[^"]+)\)"/.exec(python)[1].split("|");
+    assert.deepEqual([...MINOR_TYPES].sort(), [...minorFromPython].sort(), "MINOR_TYPES drift between the mjs port and ci/constants.py");
+    assert.deepEqual([...PATCH_TYPES].sort(), [...patchFromPython].sort(), "PATCH_TYPES drift between the mjs port and ci/constants.py");
+    assert.deepEqual([...patternTypes].sort(), [...minorFromPython, ...patchFromPython].sort(), "the python regex no longer lists exactly the accepted types (order in the regex is irrelevant; the set must match)");
+    for (const type of [...minorFromPython, ...patchFromPython]) assert.equal(parseConventionalCommit(`${type}: x`).valid, true, type);
+  });
+
   it("parses the documented types into the documented bumps", () => {
     assert.deepEqual(parseConventionalCommit("feat: add export command"), {
       valid: true, type: "feat", scope: null, breaking: false, description: "add export command", bump: "minor",
