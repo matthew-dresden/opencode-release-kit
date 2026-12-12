@@ -97,6 +97,7 @@ export const GOVERNANCE_FILES = [
   "githooks/pre-push",
   "scripts/security/install-hooks.sh",
   "scripts/security/scan-history.sh",
+  "scripts/security/scan-push-range.sh",
   "scripts/security/README.md",
 ];
 

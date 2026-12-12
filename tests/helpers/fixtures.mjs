@@ -71,6 +71,7 @@ export const EXPECTED_GOVERNANCE_FILES = [
   "scripts/security/README.md",
   "scripts/security/install-hooks.sh",
   "scripts/security/scan-history.sh",
+  "scripts/security/scan-push-range.sh",
 ];
 
 // The triggers that run in the base repository's context (for most the default

@@ -1,7 +1,9 @@
 #!/bin/sh
-# The one shared secret-scan gate, used by githooks/pre-push and CI
-# (.github/workflows/security.yml). Scans the full history of every ref and
-# reports only findings that are NOT in the reviewed baseline
+# The CI full-history secret-scan gate (.github/workflows/security.yml). Since
+# the AzDO 2982 scoping the pre-push hook runs scripts/security/
+# scan-push-range.sh (the pushed range, same baseline) instead; this script
+# remains the full-history backstop over every ref. Scans the full history of
+# every ref and reports only findings that are NOT in the reviewed baseline
 # (.gitleaks-baseline.json). The baseline is matched with --redact, so the scan
 # must run with --redact too (see scripts/security/README.md).
 set -eu

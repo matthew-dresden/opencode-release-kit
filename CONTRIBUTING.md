@@ -76,6 +76,8 @@ npm run check:workflows
 sh scripts/security/scan-history.sh
 ```
 
+The last command is the full-history baselined scan (the CI backstop). The installed pre-push hook runs the same gate scoped to the pushed range (`scripts/security/scan-push-range.sh`, AzDO 2982): unrelated tags and branches that are not ancestors of a pushed tip no longer block a push, and CI still scans full history on the PR run.
+
 Update the docs in the same PR as the code: README, this file, `scripts/security/README.md`.
 
 ## Python
