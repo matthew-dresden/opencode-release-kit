@@ -1,0 +1,87 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  The OIDC-to-SSM role of the opencode release kit (AzDO #2979 phase 1):
+  GitHub Actions workflows in the declared repositories assume this role to
+  read the release kit's SSM parameters - the GitHub App credential material
+  the release automation needs - without any stored secret in any repository.
+  TEMPLATE ONLY: this stack is not deployed by the kit; deploying it is a
+  separate, owner-gated step. The GitHub OIDC provider
+  (token.actions.githubusercontent.com) is an account-level resource created
+  once per account; this template takes its ARN as a parameter instead of
+  guessing it. The intrinsic functions are spelled in their long forms
+  (Ref, Fn::Split, Fn::Sub, Fn::GetAtt) so the template stays plain YAML.
+
+Parameters:
+  RoleName:
+    Type: String
+    Description: >-
+      The IAM role name of record (the caller's assume-role credential and
+      the estate's records reference this exact name).
+
+  GitHubOidcProviderArn:
+    Type: String
+    Description: >-
+      The account's GitHub OIDC provider ARN, of the shape
+      arn:aws:iam::<account-id>:oidc-provider/token.actions.githubusercontent.com
+      (the account id is deliberately never written in this template).
+
+  RepositorySubPatterns:
+    Type: String
+    Default: "repo:matthew-dresden/opencode-release-kit:environment:release"
+    Description: >-
+      Comma-separated token.actions.githubusercontent.com:sub patterns the
+      role may be assumed for, e.g.
+      repo:OWNER/REPO:environment:release. Every pattern must pin the
+      repository and the ref/environment; a bare repo:OWNER/REPO:* loosens
+      the trust boundary and must not be listed.
+
+  SsmParameterPath:
+    Type: String
+    Default: "/opencode-release-kit"
+    Description: >-
+      The SSM parameter path prefix the role may read (the release kit's
+      parameters live under <path>/..., e.g. <path>/github-app/private-key).
+
+Resources:
+  ReleaseKitOidcRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Ref: RoleName
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRoleWithWebIdentity
+            Principal:
+              Federated:
+                Ref: GitHubOidcProviderArn
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+              "ForAnyValue:StringLike":
+                "token.actions.githubusercontent.com:sub":
+                  Fn::Split:
+                    - ","
+                    - Ref: RepositorySubPatterns
+      Policies:
+        - PolicyName: read-release-kit-parameters
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource:
+                  Fn::Sub: "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmParameterPath}*"
+
+Outputs:
+  RoleArn:
+    Description: >-
+      The role the release workflows assume (the caller passes it through
+      aws-actions/configure-aws-credentials with the same OIDC audience).
+    Value:
+      Fn::GetAtt:
+        - ReleaseKitOidcRole
+        - Arn

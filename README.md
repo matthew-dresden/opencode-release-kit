@@ -4,14 +4,12 @@ Shared, tested release and merge-gate automation for the opencode plugin reposit
 
 ## Status
 
-This repository currently ships the **foundation only**: governance files, the repo's own CI, the secret-scanning kit, the PR-title and version-immutability checks, and a tested policy gate over workflows and governance files (`npm run check:workflows`).
+This repository ships the foundation (governance files, the repo's own CI, the secret-scanning kit, the PR-title and version-immutability checks, a tested policy gate over workflows and governance files) plus the first release-kit units: the **verdict gate** composite action (the dual-gate merge discipline as a required check), the **release scripts** (conventional-commit PR title to semver bump/tag/release notes, immutable tags), and the **CloudFormation template** for the OIDC-to-SSM role (template only; deploying it is a separate, owner-gated step).
 
 **Planned, not present yet** (later changes add them; nothing below exists in the tree today):
 
-- composite GitHub Actions under `actions/` that call tested node scripts,
-- a CloudFormation template under `infra/` for the OIDC-to-SSM role that lets workflows fetch their App credentials without stored secrets,
-- a verdict gate: a machine-checkable five-judge verdict marker, enforced as a required PR check,
-- mechanical release and dependency markers,
+- the remaining composite actions (thin, SHA-pinned callers in the consumer repositories are separate units),
+- mechanical dependency markers,
 - post-merge validation,
 - provenance,
 - mutation reports.
@@ -24,23 +22,70 @@ This repository currently ships the **foundation only**: governance files, the r
 | `scripts/check-workflows.mjs` | present | CLI over the policy (`npm run check:workflows`; reads the `RELEASE_BOT_LOGIN` environment variable, see below) |
 | `scripts/check-license.mjs` | present | Apache-2.0 LICENSE / NOTICE / `package.json` gate |
 | `scripts/security/` | present | gitleaks kit: hook installer, shared history scan, hook tests |
-| `tests/` | present | `node:test` suites (behavior tests, including negative fixtures) |
+| `scripts/release/` | present | the release scripts: conventional-commit parse and semver plan, release-notes generation, the immutable-tag executor |
+| `actions/verdict-gate/` | present | the verdict gate: composite action + its tested module (the dual-gate merge discipline) |
+| `infra/oidc-github-app-ssm.yaml` | present | the OIDC-to-SSM CloudFormation template (template only, never deployed by this repository) |
+| `tests/` | present | `node:test` suites (behavior tests, including negative fixtures and refusal matrices) |
 | `ci/` | present | python 3 stdlib modules: PR-title validation, version immutability |
 | `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (full-history baselined scan) |
 | `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows |
-| `actions/` | **planned** | composite actions (does not exist yet; the policy already scans the repository root's own `action.yml`/`action.yaml` and any under `actions/` and `.github/` once it exists; only composite actions are accepted there) |
-| `infra/` | **planned** | CloudFormation templates (does not exist yet) |
+| `actions/` | present | composite actions (the policy scans every `action.yml` under it; only composite actions are accepted) |
+| `infra/` | present | CloudFormation templates |
 
 ## Using the kit from another repository
 
-No composite action is published yet. Once the first one lands, callers pin to a full 40-character commit SHA of this repository's `main`, never to a branch or a tag:
+Callers pin to a full 40-character commit SHA of this repository's `main`, never to a branch or a tag. The SHA of a change is only known once it has merged to `main`; update the pin after the merge. Dependabot (`github-actions` ecosystem) proposes SHA bumps in the caller.
 
 ```yaml
-# illustrative: this path does not exist until the first action is added
-- uses: matthew-dresden/opencode-release-kit/actions/<name>@<full-40-hex-sha> # <ref or date of that main commit>
+# the verdict gate, pinned to the main SHA that carries it (update after merge)
+- uses: matthew-dresden/opencode-release-kit/actions/verdict-gate@<full-40-hex-sha> # <ref or date of that main commit>
+  with:
+    repo: matthew-dresden/opencode-release-kit
+    pr-number: ${{ github.event.pull_request.number }}
+    marker: "VERDICT-PANEL: APPROVED"
+    writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}
+    required-checks: ${{ vars.RELEASE_REQUIRED_CHECKS }}
+    token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-Pinning by SHA makes every caller run reviewed, immutable code. Dependabot (`github-actions` ecosystem) proposes SHA bumps in the caller. The SHA of a change is only known once it has merged to `main`; update the pin after the merge.
+## The verdict gate
+
+`actions/verdict-gate/` encodes the merge discipline the kit repos run under (CONTRIBUTING.md, "Verdict panel"): green CI alone never merges. The gate passes only when BOTH hold:
+
+1. **The verdict marker.** A comment on the pull request whose body contains the `marker` string AND the full 40-hex sha of the pull request's CURRENT head, authored by the one declared `writer` login (the judge panel's identity; typically a repo variable). The writer's latest marker comment wins, so a re-reviewed head always needs a fresh verdict - a marker from an older head is the typed `marker-head-mismatch` refusal, and a marker from any other login is not a verdict at all (the `no-verdict-marker` refusal names the undeclared writers it saw).
+2. **The required checks.** Every name in `required-checks` (comma or newline separated, matched exactly as the workflows emit them) has a check run on the attested head that concluded `success`. Absent, pending and failed checks are three distinct typed refusals (`check-missing`, `check-pending`, `check-failed`), reported in the input's order.
+
+Every violation is one typed line `verdict-gate <component>: <problem>; remediation=<action>` and fails the run with exit 1. The module (`verdict-gate.mjs`) is tested through an injected fetch - the refusal matrix (no marker, undeclared writer, wrong head, missing/pending/failed checks, closed PR, API failures, pagination) never reaches the network.
+
+## The release scripts
+
+`scripts/release/` holds the flat-repository release pipeline's tested cores (pure modules; typed errors in the house format; no network in the pure paths):
+
+- **`conventional-commit.mjs`** - the PR-title parse and release plan. The tables match `ci/validate_pr_title.py` exactly (minor: `feat perf build ci revert release meta module`; patch: `fix chore docs style refactor test`; `!` is breaking/major). `planFromTitle` ties the title, the current version and the scope's tag prefix to the next strict-semver version and the tag name:
+
+  ```sh
+  node scripts/release/conventional-commit.mjs --title "feat: add export command" --current-version 1.2.3 --tag-prefix v
+  # {"type":"feat",...,"bump":"minor","nextVersion":"1.3.0","tag":"v1.3.0"}
+  ```
+
+- **`release-notes.mjs`** - the house changelog block (sections in the order Breaking Changes, Added, Fixed, Maintenance; bullets `- <description> (#<number>)`) built from the merged pull requests since the last release tag. The pure core takes the PR list and an explicit date (never a clock); the loader lists merged PRs through the GitHub API with an injected fetch; the CLI reads a PR-list JSON file and optionally rewrites a changelog file:
+
+  ```sh
+  node scripts/release/release-notes.mjs --version 1.3.0 --date 2026-12-12 --prs-file prs.json --changelog CHANGELOG.md
+  ```
+
+- **`tag-release.mjs`** - the immutable-tag executor: the tag is created once; an existing tag at the same sha is an idempotent no-op, and moving an existing tag to another sha is the typed `tag-immutable` refusal. Dry-run by default; `--execute` writes to the API (token from the `RELEASE_KIT_TOKEN` environment, never an argv):
+
+  ```sh
+  node scripts/release/tag-release.mjs --repo OWNER/REPO --tag v1.3.0 --sha <full-40-hex>   # dry run
+  RELEASE_KIT_TOKEN=... node scripts/release/tag-release.mjs --repo OWNER/REPO --tag v1.3.0 --sha <full-40-hex> --execute
+  ```
+
+  Tag grammar: a required prefix ending in `v` (`v` for the repo release tag, `<scope>/v` for scoped ones - the estate release-tag conventions), then strict `MAJOR.MINOR.PATCH`.
+
+## The OIDC-to-SSM template
+
+`infra/oidc-github-app-ssm.yaml` is the CloudFormation template for the role GitHub Actions workflows assume (through the GitHub OIDC provider) to read the release kit's SSM parameters - the GitHub App credential material - without any stored secret. The trust boundary is pinned three ways: the OIDC provider ARN is a supplied parameter (never guessed), the audience is `sts.amazonaws.com`, and the subject must match the declared `repo:<owner>/<repo>:<ref>` patterns (comma-separated; every pattern pins the repository AND the ref or environment). The role's only grants are `ssm:GetParameter` and `ssm:GetParameters` on the declared path prefix. **The kit never deploys it**: creating the stack is an owner-gated step, and the caller repositories wire the role ARN through their own gated configuration.
 
 ## Develop
 
