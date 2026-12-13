@@ -108,19 +108,20 @@ export const REQUIRED_DEPENDABOT_ECOSYSTEMS = ["github-actions", "npm"];
 // least one owner on an explicit line.
 // Directories: accepted as `dir`, `/dir`, `dir/` and `dir/**`.
 export const CODEOWNERS_CRITICAL_PATHS = [".github", "infra", "actions"];
-// The gate itself (the policy and its CLI): accepted ONLY as the exact path,
-// with or without the leading `/`; `/file/` and `/file/**` are directory forms
+// The gate itself (the policy and its CLI) and the gitleaks baseline (whose
+// growth is an owner-approved change): accepted ONLY as the exact path, with
+// or without the leading `/`; `/file/` and `/file/**` are directory forms
 // that GitHub never applies to a file.
-export const CODEOWNERS_CRITICAL_FILES = ["scripts/workflow-policy.mjs", "scripts/check-workflows.mjs"];
+export const CODEOWNERS_CRITICAL_FILES = [".gitleaks-baseline.json", "scripts/check-workflows.mjs", "scripts/workflow-policy.mjs"];
 // The path segment of the representative probe path under each critical
 // directory (a stand-in for "some file there"; see CODEOWNERS_SIMULATED_PATHS).
 export const CODEOWNERS_CRITICAL_PROBE = "probe";
 // The concrete paths whose effective owner the CODEOWNERS simulation computes
-// (every rule evaluated in order, last match wins): the two gate scripts,
-// CODEOWNERS itself, every required workflow file, the package files, and one
-// probe path under each critical directory. For each, the last matching rule
-// must carry a valid owner and no ownerless rule may sit after its pin (see
-// checkCodeowners).
+// (every rule evaluated in order, last match wins): the two gate scripts, the
+// gitleaks baseline, CODEOWNERS itself, every required workflow file, the
+// package files, and one probe path under each critical directory. For each,
+// the last matching rule must carry a valid owner and no ownerless rule may
+// sit after its pin (see checkCodeowners).
 export const CODEOWNERS_SIMULATED_PATHS = [
   ...CODEOWNERS_CRITICAL_FILES,
   CODEOWNERS_FILE,

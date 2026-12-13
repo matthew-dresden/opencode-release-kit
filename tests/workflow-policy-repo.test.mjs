@@ -264,7 +264,7 @@ describe("checkRepository: wiring of dependabot, CODEOWNERS and the gitleaks che
 
   it("runs the CODEOWNERS checks over .github/CODEOWNERS", () => {
     const dir = scratchRepo();
-    writeRepoFile(dir, ".github/CODEOWNERS", "/.github/** @a\n/infra/** @a\n/actions/** @a\n/scripts/workflow-policy.mjs @a\n/scripts/check-workflows.mjs @a\n");
+    writeRepoFile(dir, ".github/CODEOWNERS", "/.github/** @a\n/infra/** @a\n/actions/** @a\n/scripts/workflow-policy.mjs @a\n/scripts/check-workflows.mjs @a\n/.gitleaks-baseline.json @a\n");
     const violations = checkRepository(dir);
     assert.deepEqual(rules(violations), ["codeowners-default"]);
     assert.equal(violations[0].file, ".github/CODEOWNERS");
@@ -741,7 +741,7 @@ describe("checkDependabot", () => {
 
 describe("checkCodeowners", () => {
   const owners = (...lines) => `${lines.join("\n")}\n`;
-  const critical = [".github/** @a", "infra/** @a", "actions/** @a", "scripts/workflow-policy.mjs @a", "scripts/check-workflows.mjs @a"];
+  const critical = [".github/** @a", "infra/** @a", "actions/** @a", "scripts/workflow-policy.mjs @a", "scripts/check-workflows.mjs @a", ".gitleaks-baseline.json @a"];
   const everyCritical = [...EXPECTED_CODEOWNERS_CRITICAL_PATHS, ...EXPECTED_CODEOWNERS_CRITICAL_FILES];
   // The default rule, then the pins; `extra` lines come after them.
   const pinnedWith = (...extra) => owners("* @a", ...critical, ...extra);
@@ -751,7 +751,10 @@ describe("checkCodeowners", () => {
   const SIMULATED = EXPECTED_CODEOWNERS_SIMULATED_PATHS;
   const WORKFLOW_PATHS = SIMULATED.filter((p) => p.startsWith(".github/workflows/"));
   const GITHUB_PATHS = SIMULATED.filter((p) => p.startsWith(".github/"));
-  const GATE_PATHS = EXPECTED_CODEOWNERS_CRITICAL_FILES;
+  // The gate scripts (the exact-path pins under scripts/); the gitleaks baseline
+  // is also a critical file, but it lives at the root, so scripts patterns do
+  // not touch it.
+  const GATE_SCRIPT_PATHS = EXPECTED_CODEOWNERS_CRITICAL_FILES.filter((p) => p.startsWith("scripts/"));
   const TOP_LEVEL_PATHS = ["package-lock.json", "package.json"];
   // The simulated paths a violation names (each quoted in its message), sorted.
   const namedPaths = (violation) => SIMULATED.filter((p) => violation.message.includes(`"${p}"`)).sort();
@@ -761,7 +764,7 @@ describe("checkCodeowners", () => {
   });
 
   it("accepts anchored directory forms", () => {
-    const gate = ["/scripts/workflow-policy.mjs @a", "/scripts/check-workflows.mjs @a"];
+    const gate = ["/scripts/workflow-policy.mjs @a", "/scripts/check-workflows.mjs @a", "/.gitleaks-baseline.json @a"];
     assert.deepEqual(checkCodeowners(owners("* @a", "/.github/ @a", "/infra/ @a", "/actions/ @a", ...gate)), []);
     assert.deepEqual(checkCodeowners(owners("* @a", "/.github/** @a", "/infra/** @a", "/actions/** @a", ...gate)), []);
     assert.deepEqual(checkCodeowners(owners("* @a", ".github/** @a", "infra/** @a", "actions/** @a", ...gate)), []);
@@ -907,20 +910,20 @@ describe("checkCodeowners", () => {
       ["ci.yml", [".github/workflows/ci.yml"]],
       ["package.json", ["package.json"]],
       ["/package-lock.json nobody", ["package-lock.json"]],
-      ["*.json", TOP_LEVEL_PATHS],
-      ["*.mjs", GATE_PATHS],
+      ["*.json", [...TOP_LEVEL_PATHS, ".gitleaks-baseline.json"]],
+      ["*.mjs", GATE_SCRIPT_PATHS],
       ["*", SIMULATED],
       ["**", SIMULATED],
       ["/**", SIMULATED],
       ["** nobody", SIMULATED],
-      ["/*", TOP_LEVEL_PATHS],
-      ["/* # trailing comment", TOP_LEVEL_PATHS],
-      ["/scripts/", GATE_PATHS],
-      ["/scripts", GATE_PATHS],
-      ["scripts/**", GATE_PATHS],
-      ["/scripts/**", GATE_PATHS],
-      ["/scripts/ nobody", GATE_PATHS],
-      ["/scripts/*", GATE_PATHS],
+      ["/*", [...TOP_LEVEL_PATHS, ".gitleaks-baseline.json"]],
+      ["/* # trailing comment", [...TOP_LEVEL_PATHS, ".gitleaks-baseline.json"]],
+      ["/scripts/", GATE_SCRIPT_PATHS],
+      ["/scripts", GATE_SCRIPT_PATHS],
+      ["scripts/**", GATE_SCRIPT_PATHS],
+      ["/scripts/**", GATE_SCRIPT_PATHS],
+      ["/scripts/ nobody", GATE_SCRIPT_PATHS],
+      ["/scripts/*", GATE_SCRIPT_PATHS],
       ["/scripts/work?low-policy.mjs", ["scripts/workflow-policy.mjs"]],
       ["/scripts/**/check-workflows.mjs", ["scripts/check-workflows.mjs"]],
       ["**/workflow-policy.mjs", ["scripts/workflow-policy.mjs"]],
@@ -1009,7 +1012,7 @@ describe("checkCodeowners", () => {
     it("an owned line that is not an explicit pin form does not restore what an ownerless line stripped: the strip is reported as re-owned", () => {
       const violations = checkCodeowners(pinnedWith("/scripts/", "/scripts/* @b"));
       assert.equal(violations.length, 1, JSON.stringify(violations));
-      assert.deepEqual(namedPaths(violations[0]), [...GATE_PATHS].sort());
+      assert.deepEqual(namedPaths(violations[0]), [...GATE_SCRIPT_PATHS].sort());
       assert.ok(violations[0].message.includes("re-owns") && !violations[0].message.includes("overrides ownership of"), violations[0].message);
     });
 
@@ -1088,7 +1091,7 @@ describe("checkCodeowners", () => {
     it("treats an unsupported rule as matching nothing: it neither strips nor re-owns a path", () => {
       const violations = checkCodeowners(pinnedWith("/scripts/workflow-polic[y].mjs", "*.mjs"));
       assert.deepEqual(rules(violations), ["codeowners-unsupported-pattern", "codeowners-critical-path"]);
-      assert.deepEqual(namedPaths(violations[1]), [...GATE_PATHS].sort());
+      assert.deepEqual(namedPaths(violations[1]), [...GATE_SCRIPT_PATHS].sort());
     });
 
     it("reports each unsupported line once, in line order", () => {
