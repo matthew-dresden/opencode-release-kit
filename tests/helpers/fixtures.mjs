@@ -23,16 +23,17 @@ export const EXPECTED_REQUIRED_WORKFLOW_CHECKS = {
   "codeql.yml": ["analyze (javascript-typescript)", "analyze (actions)"],
 };
 
-// Directories CODEOWNERS must own with an explicit line, and the two files that
-// are the policy gate itself (pinned by exact path only).
+// Directories CODEOWNERS must own with an explicit line, and the files the
+// policy gate pins by exact path: the gate's two scripts and the gitleaks
+// baseline (its growth is an owner-approved change).
 export const EXPECTED_CODEOWNERS_CRITICAL_PATHS = [".github", "actions", "infra"];
-export const EXPECTED_CODEOWNERS_CRITICAL_FILES = ["scripts/check-workflows.mjs", "scripts/workflow-policy.mjs"];
+export const EXPECTED_CODEOWNERS_CRITICAL_FILES = [".gitleaks-baseline.json", "scripts/check-workflows.mjs", "scripts/workflow-policy.mjs"];
 
 // The concrete paths whose effective CODEOWNERS owner the policy simulates (it
 // evaluates every rule, last match wins, for each of them): the gate scripts,
-// CODEOWNERS itself, every required workflow file, the package files, and one
-// representative probe path under each critical directory. The probe segment
-// is the name the probe paths use.
+// the gitleaks baseline, CODEOWNERS itself, every required workflow file, the
+// package files, and one representative probe path under each critical
+// directory. The probe segment is the name the probe paths use.
 export const EXPECTED_CODEOWNERS_PROBE = "probe";
 export const EXPECTED_CODEOWNERS_SIMULATED_PATHS = [
   ".github/CODEOWNERS",
@@ -41,6 +42,7 @@ export const EXPECTED_CODEOWNERS_SIMULATED_PATHS = [
   ".github/workflows/ci.yml",
   ".github/workflows/codeql.yml",
   ".github/workflows/security.yml",
+  ".gitleaks-baseline.json",
   "actions/probe/action.yml",
   "infra/probe",
   "package-lock.json",
