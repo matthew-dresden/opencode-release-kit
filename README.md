@@ -28,7 +28,7 @@ This repository ships the foundation (governance files, the repo's own CI, the s
 | `tests/` | present | `node:test` suites (behavior tests, including negative fixtures and refusal matrices) |
 | `ci/` | present | python 3 stdlib modules: PR-title validation, version immutability |
 | `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (pushed-range baselined scan, AzDO 2982) |
-| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows |
+| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, plus the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared) |
 | `actions/` | present | composite actions (the policy scans every `action.yml` under it; only composite actions are accepted) |
 | `infra/` | present | CloudFormation templates |
 
@@ -56,6 +56,8 @@ Callers pin to a full 40-character commit SHA of this repository's `main`, never
 2. **The required checks.** Every name in `required-checks` (comma or newline separated, matched exactly as the workflows emit them) has a check run on the attested head that concluded `success`. Absent, pending and failed checks are three distinct typed refusals (`check-missing`, `check-pending`, `check-failed`), reported in the input's order.
 
 Every violation is one typed line `verdict-gate <component>: <problem>; input=<safe input>; remediation=<action>` - the input segment carries only safe values (the PR number, check names, logins, sha prefixes, the API path; never a token) - and fails the run with exit 1. The module (`verdict-gate.mjs`) is tested through an injected fetch - the refusal matrix (no marker, undeclared writer, wrong head, missing/pending/failed checks, closed PR, API failures, pagination) never reaches the network.
+
+This repository's own CI demonstrates the gate on its own pull requests: `.github/workflows/verdict-gate-demo.yml` calls the local `./actions/verdict-gate` (so the demo exercises the action code of the current head), lists the kit's pull-request checks as its `required-checks`, and skips until the owner declares `RELEASE_JUDGE_BOT_LOGIN`. It is a non-required job; the gate binds when the owner marks it required in branch protection. Consumer repositories wire the pinned cross-repository caller instead (see the caller workflows of the opencode-* plugin repositories).
 
 ## The release scripts
 

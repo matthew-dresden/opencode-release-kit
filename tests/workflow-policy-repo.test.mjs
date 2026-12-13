@@ -561,13 +561,13 @@ describe("checkRepository: composite actions under .github and case-insensitive 
     writeRepoFile(dir, ".github/workflows/RELEASE.YML", workflow({ runStep: "- name: bad\n        run: echo hi" }));
     writeRepoFile(dir, ".github/workflows/Deploy.Yaml", workflow());
     assert.deepEqual(located(checkRepository(dir)), ["RELEASE.YML:missing-shell"]);
-    assert.deepEqual(listWorkflowFiles(dir), ["Deploy.Yaml", "RELEASE.YML", "actionlint.yml", "ci.yml", "codeql.yml", "security.yml"]);
+    assert.deepEqual(listWorkflowFiles(dir), ["Deploy.Yaml", "RELEASE.YML", "actionlint.yml", "ci.yml", "codeql.yml", "security.yml", "verdict-gate-demo.yml"]);
   });
 
   it("does not list names that merely contain a workflow extension", () => {
     const dir = scratchRepo();
     for (const name of ["x.yml.bak", "yml", "yaml", "x.YML.bak", "ci.ymll"]) writeRepoFile(dir, `.github/workflows/${name}`, "x");
-    assert.deepEqual(listWorkflowFiles(dir), ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml"]);
+    assert.deepEqual(listWorkflowFiles(dir), ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml", "verdict-gate-demo.yml"]);
   });
 });
 
