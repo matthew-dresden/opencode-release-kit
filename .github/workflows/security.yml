@@ -2,11 +2,13 @@
 # code or history, ever). Additive to ci.yml - do not merge the two.
 #
 # One job, two layers:
-#   1. Baselined full-history scan: scripts/security/scan-history.sh, the same
-#      command as githooks/pre-push, over every ref against the reviewed
-#      .gitleaks-baseline.json. Any finding not in the baseline fails, so a
-#      missing local hook cannot skip the gate. (The baseline is empty, so
-#      this is also an unbaselined scan: every finding fails.)
+#   1. Baselined full-history scan: scripts/security/scan-history.sh, the
+#      full-history backstop over every ref against the reviewed
+#      .gitleaks-baseline.json (the pre-push hook runs the pushed-range scan,
+#      scripts/security/scan-push-range.sh, since AzDO 2982). Any finding not
+#      in the baseline fails, so a missing local hook cannot skip the gate.
+#      (The baseline is empty, so this is also an unbaselined scan: every
+#      finding fails.)
 #   2. The hook tests (scan-history, pre-push, install-hooks).
 name: security
 
@@ -54,7 +56,7 @@ jobs:
           "$RUNNER_TEMP/bin/gitleaks" version
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: gitleaks baselined full-history scan (all refs, shared with the pre-push hook)
+      - name: gitleaks baselined full-history scan (all refs, the CI backstop for the hook's pushed-range scan)
         shell: bash
         run: |
           set -euo pipefail

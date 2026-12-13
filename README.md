@@ -21,13 +21,13 @@ This repository ships the foundation (governance files, the repo's own CI, the s
 | `scripts/workflow-policy.mjs` | present | pure policy checks over workflow, composite-action and governance files |
 | `scripts/check-workflows.mjs` | present | CLI over the policy (`npm run check:workflows`; reads the `RELEASE_BOT_LOGIN` environment variable, see below) |
 | `scripts/check-license.mjs` | present | Apache-2.0 LICENSE / NOTICE / `package.json` gate |
-| `scripts/security/` | present | gitleaks kit: hook installer, shared history scan, hook tests |
+| `scripts/security/` | present | gitleaks kit: hook installer, pushed-range and full-history scans, hook tests |
 | `scripts/release/` | present | the release scripts: conventional-commit parse and semver plan, release-notes generation, the immutable-tag executor |
 | `actions/verdict-gate/` | present | the verdict gate: composite action + its tested module (the dual-gate merge discipline) |
 | `infra/oidc-github-app-ssm.yaml` | present | the OIDC-to-SSM CloudFormation template (template only, never deployed by this repository) |
 | `tests/` | present | `node:test` suites (behavior tests, including negative fixtures and refusal matrices) |
 | `ci/` | present | python 3 stdlib modules: PR-title validation, version immutability |
-| `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (full-history baselined scan) |
+| `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (pushed-range baselined scan, AzDO 2982) |
 | `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows |
 | `actions/` | present | composite actions (the policy scans every `action.yml` under it; only composite actions are accepted) |
 | `infra/` | present | CloudFormation templates |
