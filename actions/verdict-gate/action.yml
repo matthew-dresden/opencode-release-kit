@@ -1,0 +1,45 @@
+name: "Verdict gate"
+description: >-
+  The dual-gate merge check of the opencode release kit: a registered verdict
+  marker comment on the pull request, authored by the one declared writer,
+  must attest the pull request's current head sha, and every required check
+  of that head must have concluded success. Green CI alone never passes the
+  gate; every violation is one typed refusal line naming the gate component
+  and the remediation. Inputs travel through the step's own env, never
+  through workflow expressions in the script.
+inputs:
+  repo:
+    description: "owner/name of the repository the pull request lives in"
+    required: true
+  pr-number:
+    description: "the pull request number"
+    required: true
+  marker:
+    description: "the registered verdict marker string the declared writer posts (the comment body must also carry the head sha it attests)"
+    required: true
+  writer:
+    description: "the one login whose verdict marker counts (typically the judge panel's GitHub App bot login)"
+    required: true
+  required-checks:
+    description: "the required status checks, comma or newline separated, named exactly as the workflows emit them"
+    required: true
+  token:
+    description: "a token with pull-request and checks read access (secrets.GITHUB_TOKEN or the app token)"
+    required: true
+outputs:
+  attested-sha:
+    description: "the full head sha the verdict marker attests"
+    value: ${{ steps.verdict.outputs.attested-sha }}
+runs:
+  using: composite
+  steps:
+    - id: verdict
+      shell: bash
+      env:
+        VG_REPO: ${{ inputs.repo }}
+        VG_PR_NUMBER: ${{ inputs.pr-number }}
+        VG_MARKER: ${{ inputs.marker }}
+        VG_WRITER: ${{ inputs.writer }}
+        VG_REQUIRED_CHECKS: ${{ inputs.required-checks }}
+        VG_TOKEN: ${{ inputs.token }}
+      run: node "$GITHUB_ACTION_PATH/verdict-gate.mjs"
