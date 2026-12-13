@@ -10,3 +10,8 @@
 /actions/** @matthew-dresden
 /scripts/workflow-policy.mjs @matthew-dresden
 /scripts/check-workflows.mjs @matthew-dresden
+
+# The gitleaks baseline holds the secret findings accepted for this
+# repository, so it is pinned by exact path like the gate files above:
+# every change to it is owner-reviewed.
+/.gitleaks-baseline.json @matthew-dresden
