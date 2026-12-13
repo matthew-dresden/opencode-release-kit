@@ -13,11 +13,13 @@
 // non-empty tenth page), so the semantics live once, with the callers naming
 // their own tool and error factory for the refusal lines.
 //
-// Errors: the caller supplies `makeError(component, problem, remediation)`
+// Errors: the caller supplies `makeError(component, problem, input, remediation)`
 // (its own typed-error class in the house format
-// "<tool> <component>: <problem>; input=<input>; remediation=<remediation>"),
-// so every module keeps its own name and instanceof semantics while the
-// wording is assembled here.
+// "<tool> <component>: <problem>; input=<input>; remediation=<remediation>");
+// the four arguments are the component, the problem, the SAFE input the
+// refusal echoes (the failing API path), and the remediation - so every
+// module keeps its own name and instanceof semantics while the wording is
+// assembled here.
 export const API_VERSION = "2022-11-28"
 export const PER_PAGE = 100
 export const MAX_PAGES = 10

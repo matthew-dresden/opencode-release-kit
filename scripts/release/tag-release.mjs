@@ -14,6 +14,8 @@
 
 import { pathToFileURL } from "node:url"
 
+import { ghHeaders } from "./github-api.mjs"
+
 const SHA_PATTERN = /^[0-9a-f]{40}$/
 const COMPONENT = /^(0|[1-9]\d*)$/
 
@@ -75,12 +77,6 @@ export function planTag({ tag, sha, existingRefSha }) {
   return { action: "create", tag, sha }
 }
 
-const ghHeaders = (token) => ({
-  Authorization: `Bearer ${token}`,
-  Accept: "application/vnd.github+json",
-  "X-GitHub-Api-Version": "2022-11-28",
-})
-
 // the CLI: dry-run by default (the plan is validated, nothing is written to
 // GitHub); --execute performs the create against the API, refusing to move
 // an existing tag. The token comes from the RELEASE_KIT_TOKEN environment
@@ -130,7 +126,12 @@ export async function createTagRef({ repo, tag, sha, token, fetchImpl = globalTh
     } catch (error) {
       throw new TagReleaseError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
     }
-    const body = await response.json().catch(() => ({}))
+    let body
+    try {
+      body = await response.json()
+    } catch (error) {
+      throw new TagReleaseError("api", `the ${what} request answered ${response.status} with an unparseable body (${error.message})`, path, "check the repository, the token scopes and the commit sha, then re-run")
+    }
     if (!response.ok) {
       throw new TagReleaseError("api", `the ${what} request answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository, the token scopes and the commit sha, then re-run")
     }

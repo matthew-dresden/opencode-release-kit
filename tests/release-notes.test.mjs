@@ -198,6 +198,7 @@ describe("fetchMergedPullRequests (the injected-fetch loader)", () => {
     );
     assert.equal(capHit.refused, true, "the cap must refuse, not pass");
     assert.match(capHit.error.message, /release-notes api:.*10 pages/);
+    assert.match(capHit.error.message, /remediation=the listing outran the walk cap/, "the designed remediation text survives the factory wiring");
     const shortTenth = await fetchMergedPullRequests({
       repo: "o/r", sinceTag: "v1.2.3", token: "t",
       fetchImpl: routed([

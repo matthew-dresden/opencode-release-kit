@@ -89,12 +89,14 @@ describe("the verdict-gate CLI (actions/verdict-gate/verdict-gate.mjs - the entr
   it("refuses typed, exit 1 when the required-check list is empty after parsing (a gate without required checks would pass on green CI alone)", () => {
     const result = runGate({ VG_REPO: "o/r", VG_PR_NUMBER: "7", VG_MARKER: "m", VG_WRITER: "w", VG_REQUIRED_CHECKS: " ,", VG_TOKEN: "t" });
     assert.equal(result.status, 1, `stderr: ${result.stderr}`);
+    assert.equal(result.stdout, "", "a refusal prints nothing on stdout");
     assert.match(result.stderr, /^verdict-gate required-checks: /);
   });
 
   it("refuses typed, exit 1 when no token is configured (the empty value is refused before any fetch, never sent anywhere)", () => {
     const result = runGate({ VG_REPO: "o/r", VG_PR_NUMBER: "7", VG_MARKER: "m", VG_WRITER: "w", VG_REQUIRED_CHECKS: "test", VG_TOKEN: "", GITHUB_TOKEN: "" });
     assert.equal(result.status, 1, `stderr: ${result.stderr}`);
+    assert.equal(result.stdout, "", "a refusal prints nothing on stdout");
     assert.match(result.stderr, /^verdict-gate inputs: /);
     assert.match(result.stderr, /token/);
   });

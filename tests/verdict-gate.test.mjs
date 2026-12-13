@@ -136,6 +136,7 @@ describe("the green path: marker by the declared writer attesting the current he
       (error) => {
         assert.match(error.message, /verdict-gate api:.*10 pages/);
         assert.match(error.message, /; input=/, "the house format carries the safe input segment");
+        assert.match(error.message, /remediation=the listing outran/, "the designed remediation text survives the factory wiring");
         return true;
       },
     );

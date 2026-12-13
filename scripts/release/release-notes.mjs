@@ -30,7 +30,7 @@
 // Typed errors follow the house format
 // "release-notes <component>: <problem>; input=<input>; remediation=<remediation>".
 // Components: version-parse (rebranded from the shared parser), date,
-// tag-ref, commit, api, pulls.
+// tag-ref, commit, api.
 
 import { pathToFileURL } from "node:url"
 
@@ -154,7 +154,9 @@ export async function fetchMergedPullRequests({ repo, sinceTag, token, fetchImpl
     get: (path) => get(`/pulls${path}`, "pulls"),
     firstPath: "?state=closed&sort=created&direction=desc",
     what: "pull",
-    makeError: (component, problem, remediation) => new NotesError(component, problem, repo, remediation),
+    // the safe input of a walk refusal is the failing API path (the repo
+    // name is not an input here); the remediation text is the walk's own
+    makeError: (component, problem, input, remediation) => new NotesError(component, problem, input, remediation),
   })
   return entries
     .filter((entry) => entry?.merged_at !== null && entry?.merged_at !== undefined && entry.merged_at > sinceDate)
