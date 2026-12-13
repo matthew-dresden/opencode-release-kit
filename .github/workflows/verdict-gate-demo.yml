@@ -12,6 +12,14 @@
 # It stays non-required: the gate becomes binding only when the owner marks
 # `verdict-gate-demo` required in branch protection.
 #
+# Re-run surface: this workflow triggers on pull_request only. Unlike the
+# consumer callers it has no issue_comment re-run trigger, because the kit's
+# own workflow policy denies that privileged trigger (a comment is
+# outside-actor free text and the policy's allowlist for it is empty by
+# design). The demo is advisory and is re-run by hand or by a new push; the
+# consumer callers, the real enforcement surface, carry the guarded
+# issue_comment re-run.
+#
 # The step calls the kit's own composite action through the local path, so the
 # demo exercises the action code of the current pull request head. Consumer
 # repositories call the same action cross-repository, pinned to this
@@ -34,6 +42,7 @@ concurrency:
 jobs:
   verdict-gate-demo:
     if: vars.RELEASE_JUDGE_BOT_LOGIN != ''
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - name: Verdict gate demo (registered verdict marker + required checks)
