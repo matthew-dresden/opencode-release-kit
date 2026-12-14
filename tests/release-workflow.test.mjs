@@ -45,6 +45,7 @@ describe("the release workflow (the reusable App-bot release flow)", () => {
   it("is called through workflow_call with the declared inputs, secrets and outputs", () => {
     const call = workflow.on?.workflow_call;
     assert.ok(call, "workflow_call trigger missing");
+    assert.equal(call.inputs?.["kit-ref"]?.required, true, "input kit-ref (the caller's own pin, restated)");
     for (const input of ["tag-prefix", "branch-prefix", "base-branch", "node-version"]) {
       assert.equal(call.inputs?.[input]?.type, "string", `input ${input}`);
     }
@@ -77,12 +78,12 @@ describe("the release workflow (the reusable App-bot release flow)", () => {
     }
   });
 
-  it("checks out the kit itself at the pinned workflow sha (never the caller's tree)", () => {
+  it("checks out the kit itself at the caller-pinned sha (never the caller's tree)", () => {
     for (const [jobId, job] of Object.entries(workflow.jobs)) {
       const checkout = job.steps.find((step) => String(step.uses ?? "").startsWith("actions/checkout@"));
       assert.ok(checkout, `job ${jobId} has no checkout`);
-      assert.equal(checkout.with.repository, "${{ job.workflow_repository }}");
-      assert.equal(checkout.with.ref, "${{ job.workflow_sha }}");
+      assert.equal(checkout.with.repository, "matthew-dresden/opencode-release-kit", `job ${jobId}`);
+      assert.equal(checkout.with.ref, "${{ inputs.kit-ref }}", `job ${jobId}: the scripts ride the caller's restated pin`);
       assert.equal(checkout.with["persist-credentials"], false);
       assert.ok(checkout.uses.includes(CHECKOUT_PIN), `job ${jobId}: the checkout pin is not the estate pin`);
     }

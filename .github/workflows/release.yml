@@ -1,10 +1,15 @@
 # The kit's release workflow (AzDO #3133): the App-bot release flow as a
 # reusable workflow. A caller wires it to its default branch's push and pins
 # it by this file's full 40-hex commit SHA (see the README, "Using the kit
-# from another repository"); GitHub executes the pinned copy, and
-# job.workflow_repository / job.workflow_sha are that same pinned commit, so
-# the checked-out release scripts always match the workflow the caller
-# invoked - no second pin to maintain.
+# from another repository"); GitHub executes the pinned copy, and the caller
+# passes THAT SAME SHA as the required kit-ref input, so the checked-out
+# release scripts always match the workflow the caller invoked. The
+# duplication is deliberate and guarded: the caller's shape test refuses any
+# head where the uses pin and the kit-ref input disagree, so Dependabot's
+# pin bumps fail loud until the input rides along. (The job.workflow_sha
+# self-identity would remove the duplication, but actionlint - the estate's
+# own required check - does not know those context properties yet, and
+# suppressing its findings is never an option.)
 #
 # The two arms of one release:
 #   - release-pr (every push that is NOT a release commit): the conventional
@@ -34,6 +39,10 @@ name: Release
 on:
   workflow_call:
     inputs:
+      kit-ref:
+        description: "the full 40-hex commit SHA this workflow file is pinned at - the same SHA the caller's uses: names (required; the caller's shape test pins the equality)"
+        type: string
+        required: true
       tag-prefix:
         description: "the scope's release tag prefix, e.g. v (required by the estate release-tag grammar; there is no default prefix in the scripts)"
         type: string
@@ -84,11 +93,11 @@ jobs:
     outputs:
       pr-number: ${{ steps.release-pr.outputs.pr-number }}
     steps:
-      - name: Check out the release kit at the pinned workflow sha
+      - name: Check out the release kit at the caller-pinned sha
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
+          repository: matthew-dresden/opencode-release-kit
+          ref: ${{ inputs.kit-ref }}
           persist-credentials: false
 
       - name: Plan (is this push a release commit?)
@@ -146,11 +155,11 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       release-url: ${{ steps.release.outputs.release-url }}
     steps:
-      - name: Check out the release kit at the pinned workflow sha
+      - name: Check out the release kit at the caller-pinned sha
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
+          repository: matthew-dresden/opencode-release-kit
+          ref: ${{ inputs.kit-ref }}
           persist-credentials: false
 
       - name: Plan (act only on the release commit)

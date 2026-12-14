@@ -48,13 +48,14 @@ Callers pin to a full 40-character commit SHA of this repository's `main`, never
     token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-The release flow is wired the same way, as a reusable-workflow caller on the default branch's push (see [The release workflow](#the-release-workflow)):
+The release flow is wired the same way, as a reusable-workflow caller on the default branch's push (see [The release workflow](#the-release-workflow)). The caller restates its own pin as the required `kit-ref` input - the caller's shape test pins the equality, so a Dependabot pin bump that skips the input fails loud:
 
 ```yaml
 jobs:
   release:
     uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@<full-40-hex-sha> # kit main @ <ref or date of that main commit>
     with:
+      kit-ref: <full-40-hex-sha> # the same SHA the uses: line above pins
       tag-prefix: v
     secrets:
       app-id: ${{ secrets.GH_APP_ID }}
@@ -100,7 +101,7 @@ This repository's own CI demonstrates the gate on its own pull requests: `.githu
 
 ## The release workflow
 
-The pipeline above is wired end to end by **`.github/workflows/release.yml`**, the reusable App-bot release workflow (AzDO #3133). A caller repository wires it to its default branch's push and pins it by this repository's commit SHA; the workflow executes as the caller, and `job.workflow_repository` / `job.workflow_sha` - the documented reusable-workflow self-identity - let it check out the kit's scripts at exactly the SHA the caller pinned, so the workflow and its scripts can never drift apart. The two arms of one release:
+The pipeline above is wired end to end by **`.github/workflows/release.yml`**, the reusable App-bot release workflow (AzDO #3133). A caller repository wires it to its default branch's push and pins it by this repository's commit SHA; the workflow executes as the caller, and the caller restates that same SHA as the required `kit-ref` input so the checked-out release scripts always match the workflow the caller invoked (the duplication is deliberate and guarded: actionlint - the estate's required check - does not yet know the `job.workflow_*` self-identity context properties that would remove it, and suppressing its findings is never an option; the caller's shape test pins the pin/input equality instead). The two arms of one release:
 
 - **`release-pr`** (every push that is not a release commit): the conventional commits since the last release tag rank to the highest bump (a fix merged after a feat does not pull the release down), the release branch is published (created once at the base, then fast-forwarded - never force-moved; a ref that moved under the update is the typed race refusal) and the release PR opens with the bumped `package.json` and the house changelog block. A range with no commits opens nothing.
 - **`tag-release`** (only the release commit's own push, the release PR's squash merge): the immutable tag is created at the pushed commit, the previous release tag is resolved (null on the first release - the notes then list every merged pull request), the notes are generated from the merged pull requests, and the GitHub release is published.
