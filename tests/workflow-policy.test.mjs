@@ -47,7 +47,7 @@ describe("positive: the real workflows satisfy every rule", () => {
   const files = listWorkflowFiles(REPO_ROOT);
 
   it("discovers the workflow files", () => {
-    assert.deepEqual(files, ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml", "verdict-gate-demo.yml"]);
+    assert.deepEqual(files, ["actionlint.yml", "ci.yml", "codeql.yml", "release.yml", "security.yml", "verdict-gate-demo.yml"]);
   });
 
   for (const file of files) {

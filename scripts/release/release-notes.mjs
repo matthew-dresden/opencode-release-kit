@@ -112,7 +112,9 @@ export function prependChangelog(existing, block) {
 // merged_at is strictly after the commit date of `sinceTag`, in API order,
 // through the injected fetch. The tag must exist and name a commit sha (a
 // missing or odd tag is a typed refusal: notes since a tag that never
-// existed are a caller bug).
+// existed are a caller bug). `sinceTag` null (the repository's first
+// release) answers every merged pull request: there is no earlier coordinate
+// to measure from.
 export async function fetchMergedPullRequests({ repo, sinceTag, token, fetchImpl = globalThis.fetch }) {
   if (typeof fetchImpl !== "function") {
     throw new NotesError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
@@ -135,20 +137,23 @@ export async function fetchMergedPullRequests({ repo, sinceTag, token, fetchImpl
     }
     return body
   }
-  let ref
-  try {
-    ref = await get(`/git/ref/tags/${sinceTag}`, "tag-ref")
-  } catch (error) {
-    throw new NotesError("tag-ref", `the tag ref lookup failed (${error.message.replace(/^release-notes api: /, "")})`, sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
-  }
-  const sha = ref?.object?.sha
-  if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) {
-    throw new NotesError("tag-ref", "the tag ref does not name a commit sha", sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
-  }
-  const commit = await get(`/commits/${sha}`, "commit")
-  const sinceDate = commit?.commit?.committer?.date
-  if (typeof sinceDate !== "string") {
-    throw new NotesError("commit", "the tag commit carries no committer date", sinceTag, "the tag must point at a real commit of this repository")
+  let sinceDate = null
+  if (sinceTag !== null && sinceTag !== undefined) {
+    let ref
+    try {
+      ref = await get(`/git/ref/tags/${sinceTag}`, "tag-ref")
+    } catch (error) {
+      throw new NotesError("tag-ref", `the tag ref lookup failed (${error.message.replace(/^release-notes api: /, "")})`, sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
+    }
+    const sha = ref?.object?.sha
+    if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) {
+      throw new NotesError("tag-ref", "the tag ref does not name a commit sha", sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
+    }
+    const commit = await get(`/commits/${sha}`, "commit")
+    sinceDate = commit?.commit?.committer?.date
+    if (typeof sinceDate !== "string") {
+      throw new NotesError("commit", "the tag commit carries no committer date", sinceTag, "the tag must point at a real commit of this repository")
+    }
   }
   const entries = await walkPages({
     get: (path) => get(`/pulls${path}`, "pulls"),
@@ -159,13 +164,19 @@ export async function fetchMergedPullRequests({ repo, sinceTag, token, fetchImpl
     makeError: (component, problem, input, remediation) => new NotesError(component, problem, input, remediation),
   })
   return entries
-    .filter((entry) => entry?.merged_at !== null && entry?.merged_at !== undefined && entry.merged_at > sinceDate)
+    .filter((entry) => {
+      if (entry?.merged_at === null || entry?.merged_at === undefined) return false
+      return sinceDate === null || entry.merged_at > sinceDate
+    })
     .map((entry) => ({ number: entry.number, title: entry.title }))
 }
 
 // the CLI: notes from a PR-list JSON file ([{ number, title }]) plus an
 // explicit version and date (the pure core never reads a clock or the
-// network); with --changelog the house file is rewritten with the block
+// network), or - fetch mode - the merged pull requests read through the API
+// with --repo (and --since-tag, whose empty value means "every merged pull
+// request": the repository's first release). --out names the file the block
+// is written to; with --changelog the house file is rewritten with the block
 // prepended. Typed refusals on stderr with exit 1.
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href
 if (isMain) {
@@ -176,17 +187,29 @@ if (isMain) {
     return at === -1 || at + 1 >= argv.length ? undefined : argv[at + 1]
   }
   try {
-    const entries = JSON.parse(readFileSync(value("--prs-file") ?? "", "utf-8"))
-    const block = buildReleaseNotes({ version: value("--version"), date: value("--date"), entries })
+    const repo = value("--repo")
+    const version = value("--version")
+    const date = value("--date")
+    let entries
+    if (repo !== undefined) {
+      entries = await fetchMergedPullRequests({ repo, sinceTag: value("--since-tag") ?? null, token: process.env.RELEASE_KIT_TOKEN, fetchImpl: globalThis.fetch })
+    } else {
+      entries = JSON.parse(readFileSync(value("--prs-file") ?? "", "utf-8"))
+    }
+    const block = buildReleaseNotes({ version, date, entries })
+    const out = value("--out")
     const changelog = value("--changelog")
-    if (changelog === undefined) {
+    if (out !== undefined) {
+      writeFileSync(out, block)
+      console.log(`release-notes: OK (${out} carries the ${version} block)`)
+    } else if (changelog === undefined) {
       console.log(block)
     } else {
       writeFileSync(changelog, prependChangelog(readFileSync(changelog, "utf-8"), block))
       console.log(`release-notes: OK (${changelog} carries the new block on top)`)
     }
   } catch (error) {
-    console.error(error instanceof NotesError ? error.message : `release-notes input: ${error.message}; input=(see the README usage section); remediation=pass --prs-file, --version and --date`)
+    console.error(error instanceof NotesError ? error.message : `release-notes input: ${error.message}; input=(see the README usage section); remediation=pass --repo (fetch mode) or --prs-file (file mode), --version and --date`)
     process.exit(1)
   }
 }

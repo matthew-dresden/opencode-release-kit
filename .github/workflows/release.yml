@@ -1,0 +1,226 @@
+# The kit's release workflow (AzDO #3133): the App-bot release flow as a
+# reusable workflow. A caller wires it to its default branch's push and pins
+# it by this file's full 40-hex commit SHA (see the README, "Using the kit
+# from another repository"); GitHub executes the pinned copy, and
+# job.workflow_repository / job.workflow_sha are that same pinned commit, so
+# the checked-out release scripts always match the workflow the caller
+# invoked - no second pin to maintain.
+#
+# The two arms of one release:
+#   - release-pr (every push that is NOT a release commit): the conventional
+#     commits since the last release tag rank to the highest bump
+#     (scripts/release/conventional-commit.mjs), the release branch is
+#     published and the release PR opens with the bumped package.json and the
+#     generated changelog block (scripts/release/release-pr.mjs).
+#   - tag-release (only the release commit's own push, the release PR's
+#     squash merge): the immutable tag is created at the pushed commit
+#     (scripts/release/tag-release.mjs --execute), the notes are generated
+#     from the merged pull requests (scripts/release/release-notes.mjs) and
+#     the GitHub release is published (scripts/release/github-release.mjs).
+#
+# Secrets: the workflow holds none of its own. The caller passes its
+# EXISTING GitHub App credentials (app-id, app-private-key) as named secrets;
+# the App token is minted at runtime with the least scopes the arm needs.
+# The OIDC-to-SSM alternative (infra/oidc-github-app-ssm.yaml) replaces the
+# stored App credentials with an AWS role assumption; it is a template only -
+# deploying it is an owner-gated step, never this workflow's business.
+#
+# Both arms self-skip off the push event: a caller that also triggers the
+# workflow on workflow_dispatch (the registry-publish path of the plugin
+# repositories) runs only the caller's own dispatch jobs; the release arms
+# green-skip, they never misread a dispatch payload as a push.
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      tag-prefix:
+        description: "the scope's release tag prefix, e.g. v (required by the estate release-tag grammar; there is no default prefix in the scripts)"
+        type: string
+        default: "v"
+      branch-prefix:
+        description: "the release branch prefix, ending in /"
+        type: string
+        default: "release/"
+      base-branch:
+        description: "the branch releases are cut from (the caller's default branch)"
+        type: string
+        default: "main"
+      node-version:
+        description: "the node version the release scripts run on (the kit supports node >= 20)"
+        type: string
+        default: "22"
+    secrets:
+      app-id:
+        description: "the GitHub App id of the caller's existing app-token channel (the release bot)"
+        required: true
+      app-private-key:
+        description: "the GitHub App private key of the caller's existing app-token channel"
+        required: true
+    outputs:
+      tag:
+        description: "the release tag the tag-release arm created (empty when this run opened a release PR)"
+        value: ${{ jobs.tag-release.outputs.tag }}
+      release-url:
+        description: "the published GitHub release URL (empty when no release was published)"
+        value: ${{ jobs.tag-release.outputs.release-url }}
+      pr-number:
+        description: "the release pull request's number (empty when this run tagged a release)"
+        value: ${{ jobs.release-pr.outputs.pr-number }}
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      pr-number: ${{ steps.release-pr.outputs.pr-number }}
+    steps:
+      - name: Check out the release kit at the pinned workflow sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Plan (is this push a release commit?)
+        id: plan
+        shell: bash
+        env:
+          COMMIT_TITLE: ${{ github.event.head_commit.message }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+        run: node scripts/release/release-commit.mjs --title "$COMMIT_TITLE" --tag-prefix "$TAG_PREFIX" --output "${GITHUB_OUTPUT}"
+
+      - name: Mint the release bot's App token (contents write, pull requests write)
+        id: release-token
+        if: steps.plan.outputs.is-release != 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.plan.outputs.is-release != 'true'
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Open (or refresh) the release pull request
+        id: release-pr
+        if: steps.plan.outputs.is-release != 'true'
+        shell: bash
+        env:
+          RELEASE_KIT_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          COMMIT_TITLE: ${{ github.event.head_commit.message }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+          BASE_BRANCH: ${{ inputs.base-branch }}
+        run: |
+          set -euo pipefail
+          node scripts/release/release-pr.mjs \
+            --repo "$RELEASE_REPO" \
+            --title "$COMMIT_TITLE" \
+            --tag-prefix "$TAG_PREFIX" \
+            --branch-prefix "$BRANCH_PREFIX" \
+            --base-branch "$BASE_BRANCH" \
+            --date "$(date -u +%F)" \
+            --output "${GITHUB_OUTPUT}"
+
+  tag-release:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      release-url: ${{ steps.release.outputs.release-url }}
+    steps:
+      - name: Check out the release kit at the pinned workflow sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Plan (act only on the release commit)
+        id: plan
+        shell: bash
+        env:
+          COMMIT_TITLE: ${{ github.event.head_commit.message }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+        run: node scripts/release/release-commit.mjs --title "$COMMIT_TITLE" --tag-prefix "$TAG_PREFIX" --output "${GITHUB_OUTPUT}"
+
+      - name: Mint the release bot's App token (contents write)
+        id: release-token
+        if: steps.plan.outputs.is-release == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.plan.outputs.is-release == 'true'
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Tag the release commit (the immutable-tag executor)
+        id: tag
+        if: steps.plan.outputs.is-release == 'true'
+        shell: bash
+        env:
+          RELEASE_KIT_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/release/tag-release.mjs \
+            --repo "$RELEASE_REPO" \
+            --tag "$RELEASE_TAG" \
+            --sha "$RELEASE_SHA" \
+            --execute
+          echo "tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Resolve the previous release tag (empty on the first release)
+        id: previous
+        if: steps.plan.outputs.is-release == 'true'
+        shell: bash
+        env:
+          RELEASE_KIT_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+        run: node scripts/release/previous-release-tag.mjs --repo "$RELEASE_REPO" --after-tag "$RELEASE_TAG" --tag-prefix "$TAG_PREFIX" --output "${GITHUB_OUTPUT}"
+
+      - name: Generate the release notes from the merged pull requests
+        id: notes
+        if: steps.plan.outputs.is-release == 'true'
+        shell: bash
+        env:
+          RELEASE_KIT_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          PREVIOUS_TAG: ${{ steps.previous.outputs.previous-tag }}
+        run: node scripts/release/release-notes.mjs --repo "$RELEASE_REPO" --since-tag "$PREVIOUS_TAG" --version "$RELEASE_VERSION" --date "$(date -u +%F)" --out "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Publish the GitHub release
+        id: release
+        if: steps.plan.outputs.is-release == 'true'
+        shell: bash
+        env:
+          RELEASE_KIT_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+        run: node scripts/release/github-release.mjs --repo "$RELEASE_REPO" --tag "$RELEASE_TAG" --notes-file "${RUNNER_TEMP}/release-notes.md" --output "${GITHUB_OUTPUT}"

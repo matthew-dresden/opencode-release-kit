@@ -4,7 +4,7 @@ Shared, tested release and merge-gate automation for the opencode plugin reposit
 
 ## Status
 
-This repository ships the foundation (governance files, the repo's own CI, the secret-scanning kit, the PR-title and version-immutability checks, a tested policy gate over workflows and governance files) plus the first release-kit units: the **verdict gate** composite action (the dual-gate merge discipline as a required check), the **release scripts** (conventional-commit PR title to semver bump/tag/release notes, immutable tags), and the **CloudFormation template** for the OIDC-to-SSM role (template only; deploying it is a separate, owner-gated step).
+This repository ships the foundation (governance files, the repo's own CI, the secret-scanning kit, the PR-title and version-immutability checks, a tested policy gate over workflows and governance files) plus the release-kit units: the **verdict gate** composite action (the dual-gate merge discipline as a required check), the **release scripts** (conventional-commit PR title to semver bump/tag/release notes, immutable tags), the **release workflow** (the reusable App-bot flow: release PR from conventional commits, tag + GitHub release with generated notes), and the **CloudFormation template** for the OIDC-to-SSM role (template only; deploying it is a separate, owner-gated step).
 
 **Planned, not present yet** (later changes add them; nothing below exists in the tree today):
 
@@ -22,13 +22,13 @@ This repository ships the foundation (governance files, the repo's own CI, the s
 | `scripts/check-workflows.mjs` | present | CLI over the policy (`npm run check:workflows`; reads the `RELEASE_BOT_LOGIN` environment variable, see below) |
 | `scripts/check-license.mjs` | present | Apache-2.0 LICENSE / NOTICE / `package.json` gate |
 | `scripts/security/` | present | gitleaks kit: hook installer, pushed-range and full-history scans, hook tests |
-| `scripts/release/` | present | the release scripts: conventional-commit parse and semver plan, release-notes generation, the immutable-tag executor |
+| `scripts/release/` | present | the release scripts: conventional-commit parse and semver plan, release-notes generation, the immutable-tag executor, the release-branch publisher, the release-PR orchestrator, the GitHub-release creator |
 | `actions/verdict-gate/` | present | the verdict gate: composite action + its tested module (the dual-gate merge discipline) |
 | `infra/oidc-github-app-ssm.yaml` | present | the OIDC-to-SSM CloudFormation template (template only, never deployed by this repository) |
 | `tests/` | present | `node:test` suites (behavior tests, including negative fixtures and refusal matrices) |
 | `ci/` | present | python 3 stdlib modules: PR-title validation, version immutability |
 | `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (pushed-range baselined scan, AzDO 2982) |
-| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, plus the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared) |
+| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared), and the release workflow (`.github/workflows/release.yml`, the reusable App-bot flow callers invoke) |
 | `actions/` | present | composite actions (the policy scans every `action.yml` under it; only composite actions are accepted) |
 | `infra/` | present | CloudFormation templates |
 
@@ -46,6 +46,19 @@ Callers pin to a full 40-character commit SHA of this repository's `main`, never
     writer: ${{ vars.RELEASE_JUDGE_BOT_LOGIN }}
     required-checks: ${{ vars.RELEASE_REQUIRED_CHECKS }}
     token: ${{ secrets.GITHUB_TOKEN }}
+```
+
+The release flow is wired the same way, as a reusable-workflow caller on the default branch's push (see [The release workflow](#the-release-workflow)):
+
+```yaml
+jobs:
+  release:
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/release.yml@<full-40-hex-sha> # kit main @ <ref or date of that main commit>
+    with:
+      tag-prefix: v
+    secrets:
+      app-id: ${{ secrets.GH_APP_ID }}
+      app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
 ```
 
 ## The verdict gate
@@ -84,6 +97,17 @@ This repository's own CI demonstrates the gate on its own pull requests: `.githu
   ```
 
   Tag grammar: a required prefix ending in `v` (`v` for the repo release tag, `<scope>/v` for scoped ones - the estate release-tag conventions), then strict `MAJOR.MINOR.PATCH`.
+
+## The release workflow
+
+The pipeline above is wired end to end by **`.github/workflows/release.yml`**, the reusable App-bot release workflow (AzDO #3133). A caller repository wires it to its default branch's push and pins it by this repository's commit SHA; the workflow executes as the caller, and `job.workflow_repository` / `job.workflow_sha` - the documented reusable-workflow self-identity - let it check out the kit's scripts at exactly the SHA the caller pinned, so the workflow and its scripts can never drift apart. The two arms of one release:
+
+- **`release-pr`** (every push that is not a release commit): the conventional commits since the last release tag rank to the highest bump (a fix merged after a feat does not pull the release down), the release branch is published (created once at the base, then fast-forwarded - never force-moved; a ref that moved under the update is the typed race refusal) and the release PR opens with the bumped `package.json` and the house changelog block. A range with no commits opens nothing.
+- **`tag-release`** (only the release commit's own push, the release PR's squash merge): the immutable tag is created at the pushed commit, the previous release tag is resolved (null on the first release - the notes then list every merged pull request), the notes are generated from the merged pull requests, and the GitHub release is published.
+
+Secrets: the workflow holds none of its own. The caller passes its existing GitHub App credentials (`app-id`, `app-private-key`) as named workflow-call secrets - never `secrets: inherit` - and each arm mints the App token at runtime with the least scopes it needs (`contents: write` for the tag arm, plus `pull-requests: write` for the PR arm). The job token stays read-only (`permissions: {}` at the top, `contents: read` per job); every write rides the App token. The release scripts check out no caller code: the release PR is built through the REST API, so no pull-request-controlled tree is ever executed. Both arms self-skip off the `push` event, so a caller that also triggers the workflow on `workflow_dispatch` (the registry-publish path) runs only its own dispatch jobs.
+
+The release-commit parse both arms read lives in `scripts/release/release-commit.mjs` (`chore(release): vX.Y.Z`, with or without the squash `(#N)` suffix), and the previous-tag resolution in `scripts/release/previous-release-tag.mjs`. Every module above is tested through injected fetches; no test reaches the network. The OIDC-to-SSM alternative (`infra/oidc-github-app-ssm.yaml`) replaces the stored App credentials with a role assumption; it is a template only - deploying it is an owner-gated step.
 
 ## The OIDC-to-SSM template
 

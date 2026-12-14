@@ -558,16 +558,19 @@ describe("checkRepository: composite actions under .github and case-insensitive 
 
   it("reports a bad step in an uppercase-named workflow and lists it", () => {
     const dir = scratchRepo();
-    writeRepoFile(dir, ".github/workflows/RELEASE.YML", workflow({ runStep: "- name: bad\n        run: echo hi" }));
+    // BADSHELL.YML, not RELEASE.YML: the real workflows include release.yml, and
+    // a fixture whose name differs only in case would collide on a
+    // case-insensitive checkout instead of adding a file.
+    writeRepoFile(dir, ".github/workflows/BADSHELL.YML", workflow({ runStep: "- name: bad\n        run: echo hi" }));
     writeRepoFile(dir, ".github/workflows/Deploy.Yaml", workflow());
-    assert.deepEqual(located(checkRepository(dir)), ["RELEASE.YML:missing-shell"]);
-    assert.deepEqual(listWorkflowFiles(dir), ["Deploy.Yaml", "RELEASE.YML", "actionlint.yml", "ci.yml", "codeql.yml", "security.yml", "verdict-gate-demo.yml"]);
+    assert.deepEqual(located(checkRepository(dir)), ["BADSHELL.YML:missing-shell"]);
+    assert.deepEqual(listWorkflowFiles(dir), ["BADSHELL.YML", "Deploy.Yaml", "actionlint.yml", "ci.yml", "codeql.yml", "release.yml", "security.yml", "verdict-gate-demo.yml"]);
   });
 
   it("does not list names that merely contain a workflow extension", () => {
     const dir = scratchRepo();
     for (const name of ["x.yml.bak", "yml", "yaml", "x.YML.bak", "ci.ymll"]) writeRepoFile(dir, `.github/workflows/${name}`, "x");
-    assert.deepEqual(listWorkflowFiles(dir), ["actionlint.yml", "ci.yml", "codeql.yml", "security.yml", "verdict-gate-demo.yml"]);
+    assert.deepEqual(listWorkflowFiles(dir), ["actionlint.yml", "ci.yml", "codeql.yml", "release.yml", "security.yml", "verdict-gate-demo.yml"]);
   });
 });
 
