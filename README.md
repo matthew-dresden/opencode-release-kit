@@ -28,7 +28,7 @@ This repository ships the foundation (governance files, the repo's own CI, the s
 | `tests/` | present | `node:test` suites (behavior tests, including negative fixtures and refusal matrices) |
 | `ci/` | present | python 3 stdlib modules: PR-title validation, version immutability |
 | `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (pushed-range baselined scan, AzDO 2982) |
-| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared), and the release workflow (`.github/workflows/release.yml`, the reusable App-bot flow callers invoke) |
+| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared), the release workflow (`.github/workflows/release.yml`, the reusable App-bot flow callers invoke), and the mutation report (`.github/workflows/mutation-report.yml`, the reusable advisory StrykerJS report callers invoke, AzDO #2963) |
 | `actions/` | present | composite actions (the policy scans every `action.yml` under it; only composite actions are accepted) |
 | `infra/` | present | CloudFormation templates |
 
@@ -111,6 +111,30 @@ Secrets: the workflow holds none of its own. The caller passes its existing GitH
 The release-commit parse both arms read lives in `scripts/release/release-commit.mjs` (`chore(release): vX.Y.Z`, with or without the squash `(#N)` suffix), and the previous-tag resolution in `scripts/release/previous-release-tag.mjs`. Every module above is tested through injected fetches; no test reaches the network. The OIDC-to-SSM alternative (`infra/oidc-github-app-ssm.yaml`) replaces the stored App credentials with a role assumption; it is a template only - deploying it is an owner-gated step.
 
 **Caller wiring requirements** (the tag arm acts on any push to the base branch whose commit subject parses as a release commit, so the caller's branch settings are part of the security boundary): the caller must protect its base branch (pull requests required, for the release bot and humans alike) and apply tag-protection rulesets matching its release-tag grammar, so a direct push of a release commit cannot trigger the tag arm outside the reviewed release-PR path; it must ship the shape test pinning the `uses:` pin and the `kit-ref` input together; and it passes its existing App credentials as the named secrets - the kit's workflow holds none of its own.
+
+## The mutation report
+
+The mutation report (AzDO #2963, phase 1) is the kit's reusable StrykerJS CI report: every pull request gets a mutation score, a surviving-mutant table in the job summary, and the full JSON/HTML report pair as the `mutation-report` artifact. The run is **advisory by contract**: `thresholds.break` is `null` in the caller's `stryker.config.json`, so a low score never fails the job, and the check is not in any caller's verdict-gate `required-checks` list. Phase 2 of the AzDO item (a minimum kill-rate gate) flips per repo by setting `break` in that repo's config and adding the check name to its `required-checks` - both after scores stabilize, never before.
+
+The goal is concrete: end the judge-by-judge survivor discovery loop. Instead of each judge panel manually probing whether a survived-mutant class exists, the run enumerates the surviving mutants automatically, per pull request, at the head.
+
+Caller wiring requirements (all three are caller-repo files; the workflow reads nothing else):
+
+- `stryker.config.json` at the caller's root: `testRunner: "command"`, `thresholds.break: null`, both reporters under `reports/mutation/`.
+- a `test:mutation` npm script whose command is the mutation run's test suite, with `commandRunner.command` set to `npm run test:mutation`. The suite is the caller's fast logic tests, not the whole `npm test`: the command runner executes the full command once per mutant, so a per-second process-spawning suite (repo-control scans, hook arms) would price the run out of CI - and the mutate surface and its test command must grow together (a file added to `mutate` without a suite that exercises it just buys false survivors). The kit's own `tests/mutation-report.test.mjs` pins the config/script equality and that pairing; mirror that shape test in the caller.
+- `@stryker-mutator/core` as a devDependency and a committed `package-lock.json` (the workflow installs with `npm ci --ignore-scripts`).
+
+The caller itself is a thin job pinned to this file's full 40-hex SHA, granting its job `contents: read` - exactly what the `mutation-report` job requests (the reusable-workflow nesting rule):
+
+```yaml
+jobs:
+  mutation-report:
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/mutation-report.yml@<full-40-hex-sha> # kit main @ <ref or date of that main commit>
+    permissions:
+      contents: read
+```
+
+Dependabot bumps the action pins inside this workflow (`checkout`, `setup-node`, `upload-artifact`); the kit's own policy tests re-verify the SHA-plus-version-comment shape on every pull request, so a caller inherits the bumped pins only by moving its kit pin.
 
 ## The OIDC-to-SSM template
 

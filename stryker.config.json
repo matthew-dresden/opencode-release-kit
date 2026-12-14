@@ -1,0 +1,28 @@
+{
+  "testRunner": "command",
+  "commandRunner": {
+    "command": "npm run test:mutation"
+  },
+  "mutate": [
+    "scripts/workflow-policy.mjs",
+    "scripts/check-license.mjs"
+  ],
+  "reporters": [
+    "clear-text",
+    "progress",
+    "html",
+    "json"
+  ],
+  "htmlReporter": {
+    "fileName": "reports/mutation/mutation.html"
+  },
+  "jsonReporter": {
+    "fileName": "reports/mutation/mutation.json"
+  },
+  "thresholds": {
+    "high": 80,
+    "low": 60,
+    "break": null
+  },
+  "concurrency": 3
+}
