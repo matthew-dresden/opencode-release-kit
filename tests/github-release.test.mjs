@@ -79,6 +79,7 @@ describe("the github-release CLI", () => {
       // The CLI uses global fetch; point it at the injected seam through the
       // exported option instead - the runCli signature takes fetchImpl.
       const result = await runCli(["--repo", "o/r", "--tag", "v1.3.0", "--notes-file", notes, "--output", output], {
+        token: "t",
         fetchImpl: async (url, options = {}) => {
           seen.push(options.method ?? "GET");
           if (seen.length === 1) return notFound();
@@ -97,5 +98,13 @@ describe("the github-release CLI", () => {
     const result = await runCli(["--repo", "o/r", "--tag", "v1.3.0", "--notes-file", "/nonexistent/notes.md"]);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /github-release /);
+  });
+
+  it("refuses an empty RELEASE_KIT_TOKEN with the typed token preflight (no call may fire)", async () => {
+    const { runCli } = await import("../scripts/release/github-release.mjs");
+    const result = await runCli(["--repo", "o/r", "--tag", "v1.3.0", "--notes-file", "/nonexistent/notes.md"], { token: "" });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^github-release token: /);
+    assert.match(result.stderr, /export RELEASE_KIT_TOKEN/);
   });
 });

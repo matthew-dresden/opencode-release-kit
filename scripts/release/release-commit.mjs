@@ -89,7 +89,7 @@ export async function runCli(argv, { writeOutputFile } = {}) {
   const output = value("--output")
   try {
     if (title === undefined || tagPrefix === undefined) {
-      throw new ReleaseCommitError("title", "the --title or --tag-prefix argument is missing", "(arguments)", "pass --title \"$COMMIT_TITLE\" and --tag-prefix from the workflow's env")
+      throw new ReleaseCommitError("input", "the --title or --tag-prefix argument is missing", "(arguments)", "pass --title \"$COMMIT_TITLE\" and --tag-prefix from the workflow's env")
     }
     const parsed = parseReleaseCommit({ title, tagPrefix })
     process.stdout.write(`${JSON.stringify(parsed)}\n`)

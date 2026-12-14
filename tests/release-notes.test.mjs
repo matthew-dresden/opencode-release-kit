@@ -5,6 +5,7 @@
 // changelog prepend, and the GitHub loader that lists merged pull requests
 // since a tag through an injected fetch (no test reaches the network).
 import assert from "node:assert/strict";
+import fsSync from "node:fs";
 import { describe, it } from "node:test";
 
 import { buildReleaseNotes, fetchMergedPullRequests, groupNotes, prependChangelog } from "../scripts/release/release-notes.mjs";
@@ -209,5 +210,78 @@ describe("fetchMergedPullRequests (the injected-fetch loader)", () => {
       ]),
     });
     assert.ok(shortTenth.some((entry) => entry.number === 3), "a listing that ends on the tenth page walks to the end without the cap refusal");
+  });
+});
+
+// The CLI's fetch mode (the release workflow's notes step): the merged pull
+// requests come through the API and the block lands in --out. The
+// first-release contract is the load-bearing pin: the workflow passes
+// --since-tag "" (the previous-release-tag step writes an empty output on
+// the first release), and the empty value MUST mean "every merged pull
+// request" - zero tag-ref calls, never a tag lookup of "".
+describe("the release-notes CLI fetch mode (runCli)", () => {
+  // The notes file lives in a temp dir the CALLER removes after its
+  // assertions (a finally here would delete it before read() runs).
+  const out = async (argv, fetchImpl) => {
+    const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "release-notes-fetch-"));
+    const notes = join(dir, "notes.md");
+    const { runCli } = await import("../scripts/release/release-notes.mjs");
+    const result = await runCli([...argv, "--out", notes], { fetchImpl, token: "t", writeFile: (path, content) => fsSync.writeFileSync(path, content) });
+    return { result, read: () => readFileSync(notes, "utf8"), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  };
+
+  it("coerces an EMPTY --since-tag to the first-release contract: zero tag-ref calls, every merged pull request", async () => {
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (String(url).includes("/pulls?")) {
+        return { ok: true, status: 200, json: async () => [
+          { number: 1, title: "feat: the headline", state: "closed", merged_at: "2026-12-12T00:00:00Z" },
+          { number: 2, title: "fix: a rider", state: "closed", merged_at: "2026-12-12T01:00:00Z" },
+        ] };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    const { result, read, cleanup } = await out(["--repo", "o/r", "--since-tag", "", "--version", "0.1.0", "--date", "2026-12-13"], fetchImpl);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(calls.filter((call) => call.includes("/git/ref/tags/")).length, 0, `the empty value must never reach the API as a tag name; calls: ${calls.join(" | ")}`);
+    const block = read();
+    assert.match(block, /^## \[0\.1\.0\] - 2026-12-13/);
+    assert.match(block, /- the headline \(#1\)/);
+    assert.match(block, /- a rider \(#2\)/);
+    cleanup();
+  });
+
+  it("resolves a real --since-tag through the tag ref and the commit date", async () => {
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (String(url).includes("/git/ref/tags/v1.2.3")) return { ok: true, status: 200, json: async () => ({ object: { sha: "b".repeat(40) } }) };
+      if (String(url).includes("/commits/")) return { ok: true, status: 200, json: async () => ({ commit: { committer: { date: "2026-12-01T00:00:00Z" } } }) };
+      if (String(url).includes("/pulls?")) {
+        return { ok: true, status: 200, json: async () => [
+          { number: 7, title: "feat: since the tag", state: "closed", merged_at: "2026-12-12T00:00:00Z" },
+          { number: 3, title: "docs: before the tag", state: "closed", merged_at: "2026-11-01T00:00:00Z" },
+        ] };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    const { result, read, cleanup } = await out(["--repo", "o/r", "--since-tag", "v1.2.3", "--version", "1.3.0", "--date", "2026-12-13"], fetchImpl);
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(calls.some((call) => call.includes("/git/ref/tags/v1.2.3")), calls.join(" | "));
+    const block = read();
+    assert.match(block, /- since the tag \(#7\)/);
+    assert.ok(!block.includes("#3)"), "pulls merged before the tag commit are excluded");
+    cleanup();
+  });
+
+  it("refuses a fetch failure typed, exit 1", async () => {
+    const { runCli } = await import("../scripts/release/release-notes.mjs");
+    const result = await runCli(["--repo", "o/r", "--since-tag", "", "--version", "0.1.0", "--date", "2026-12-13"], { fetchImpl: async () => { throw new Error("boom"); }, token: "t" });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^release-notes api: /);
   });
 });

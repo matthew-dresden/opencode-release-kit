@@ -1,13 +1,16 @@
 // The release workflow's own shape (.github/workflows/release.yml): the
-// App-bot release flow as a reusable workflow - the caller pins it by SHA,
-// it checks out the kit itself at that same pinned SHA
-// (job.workflow_repository / job.workflow_sha, the documented reusable
-// self-checkout), holds no secrets beyond the caller-passed App credentials,
-// decides skip-or-run through the tested release-commit module, tags through
-// tag-release.mjs --execute, and publishes the release with generated notes.
-// The full workflow policy must pass over the file, and the load-bearing
-// wiring (pins, env-only interpolation, skip gates, secret surface) is
-// asserted explicitly so a regression cannot pass silently.
+// App-bot release flow as a reusable workflow - the caller pins it by SHA
+// and restates that pin as the required kit-ref input, so the workflow
+// checks out the kit at exactly the SHA the caller invoked (the job.workflow_*
+// self-identity context properties would remove the duplication, but
+// actionlint - the estate's required check - does not know them yet, and
+// suppressing its findings is never an option). The workflow holds no
+// secrets beyond the caller-passed App credentials, decides skip-or-run
+// through the tested release-commit module, tags through tag-release.mjs
+// --execute, and publishes the release with generated notes. The full
+// workflow policy must pass over the file, and the load-bearing wiring
+// (pins, env-only interpolation, skip gates, secret surface) is asserted
+// explicitly so a regression cannot pass silently.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";

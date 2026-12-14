@@ -48,7 +48,7 @@ Callers pin to a full 40-character commit SHA of this repository's `main`, never
     token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-The release flow is wired the same way, as a reusable-workflow caller on the default branch's push (see [The release workflow](#the-release-workflow)). The caller restates its own pin as the required `kit-ref` input - the caller's shape test pins the equality, so a Dependabot pin bump that skips the input fails loud:
+The release flow is wired the same way, as a reusable-workflow caller on the default branch's push (see [The release workflow](#the-release-workflow)). The caller must restate its own pin as the required `kit-ref` input and ship a shape test that refuses any head where the `uses:` pin and the input disagree - a Dependabot pin bump that skips the input then fails loud instead of skewing the workflow against its scripts:
 
 ```yaml
 jobs:
@@ -84,7 +84,7 @@ This repository's own CI demonstrates the gate on its own pull requests: `.githu
   # {"type":"feat",...,"bump":"minor","nextVersion":"1.3.0","tag":"v1.3.0"}
   ```
 
-- **`release-notes.mjs`** - the house changelog block (sections in the order Breaking Changes, Added, Fixed, Maintenance; bullets `- <description> (#<number>)`) built from the merged pull requests since the last release tag. The pure core takes the PR list and an explicit date (never a clock); the loader lists merged PRs through the GitHub API with an injected fetch; the CLI reads a PR-list JSON file and optionally rewrites a changelog file:
+- **`release-notes.mjs`** - the house changelog block (sections in the order Breaking Changes, Added, Fixed, Maintenance; bullets `- <description> (#<number>)`) built from the merged pull requests since the last release tag. The pure core takes the PR list and an explicit date (never a clock); the loader lists merged PRs through the GitHub API with an injected fetch; the CLI reads a PR-list JSON file (`--prs-file`, file mode) or fetches the merged PRs itself (`--repo`, fetch mode - what the release workflow's tag arm runs, with an empty `--since-tag` meaning "every merged pull request": the first release), and optionally rewrites a changelog file (`--changelog`) or writes the bare block (`--out`):
 
   ```sh
   node scripts/release/release-notes.mjs --version 1.3.0 --date 2026-12-12 --prs-file prs.json --changelog CHANGELOG.md
@@ -101,7 +101,7 @@ This repository's own CI demonstrates the gate on its own pull requests: `.githu
 
 ## The release workflow
 
-The pipeline above is wired end to end by **`.github/workflows/release.yml`**, the reusable App-bot release workflow (AzDO #3133). A caller repository wires it to its default branch's push and pins it by this repository's commit SHA; the workflow executes as the caller, and the caller restates that same SHA as the required `kit-ref` input so the checked-out release scripts always match the workflow the caller invoked (the duplication is deliberate and guarded: actionlint - the estate's required check - does not yet know the `job.workflow_*` self-identity context properties that would remove it, and suppressing its findings is never an option; the caller's shape test pins the pin/input equality instead). The two arms of one release:
+The pipeline above is wired end to end by **`.github/workflows/release.yml`**, the reusable App-bot release workflow (AzDO #3133). A caller repository wires it to its default branch's push and pins it by this repository's commit SHA; the workflow executes as the caller, and the caller must restate that same SHA as the required `kit-ref` input so the checked-out release scripts match the workflow the caller invoked. The duplication is deliberate and its guard is a caller-wiring requirement: actionlint - the estate's required check - does not yet know the `job.workflow_*` self-identity context properties that would remove it (suppressing its findings is never an option), so every caller must ship a shape test that refuses any head where the `uses:` pin and the `kit-ref` input disagree (a Dependabot bump that skips the input then fails loud instead of skewing trusted kit code). The two arms of one release:
 
 - **`release-pr`** (every push that is not a release commit): the conventional commits since the last release tag rank to the highest bump (a fix merged after a feat does not pull the release down), the release branch is published (created once at the base, then fast-forwarded - never force-moved; a ref that moved under the update is the typed race refusal) and the release PR opens with the bumped `package.json` and the house changelog block. A range with no commits opens nothing.
 - **`tag-release`** (only the release commit's own push, the release PR's squash merge): the immutable tag is created at the pushed commit, the previous release tag is resolved (null on the first release - the notes then list every merged pull request), the notes are generated from the merged pull requests, and the GitHub release is published.

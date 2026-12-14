@@ -22,7 +22,7 @@
 import { pathToFileURL } from "node:url"
 
 import { bumpVersion, checkTagPrefix, parseConventionalCommit, parseVersion } from "./conventional-commit.mjs"
-import { ghHeaders, walkPages, MAX_PAGES, PER_PAGE } from "./github-api.mjs"
+import { callApi, contentsFile, walkPages, MAX_PAGES, PER_PAGE } from "./github-api.mjs"
 import { buildReleaseNotes, fetchMergedPullRequests, prependChangelog } from "./release-notes.mjs"
 import { publishReleaseBranch } from "./release-branch.mjs"
 import { parseReleaseCommit, ReleaseCommitError } from "./release-commit.mjs"
@@ -73,7 +73,7 @@ export function planRelease({ title, currentVersion, tagPrefix, commitSubjects }
   let breaking = null
   let scope = null
   for (const candidate of commitSubjects) {
-    const releaseCommit = parseReleaseCommitSafe(candidate)
+    const releaseCommit = parseReleaseCommitSafe(candidate, tagPrefix)
     if (releaseCommit !== null) {
       throw new ReleasePrError(
         "release-commit",
@@ -112,9 +112,9 @@ export function planRelease({ title, currentVersion, tagPrefix, commitSubjects }
 // tag; anything else answers null (the range's ordinary commits). A
 // non-release subject that merely fails the release-commit grammar is not a
 // refusal here: the conventional-commit parse below owns those.
-function parseReleaseCommitSafe(subject) {
+function parseReleaseCommitSafe(subject, tagPrefix) {
   try {
-    const parsed = parseReleaseCommit({ title: subject, tagPrefix: "v" })
+    const parsed = parseReleaseCommit({ title: subject, tagPrefix })
     return parsed.isRelease ? parsed.tag : null
   } catch (error) {
     if (error instanceof ReleaseCommitError && error.component === "title") return null
@@ -169,11 +169,8 @@ export function releasePrBody({ plan, sinceTag, entries }) {
 //   { action: "pr-exists", branch, tag, nextVersion, prNumber, prUrl }
 //   { action: "pr-created", branch, tag, nextVersion, prNumber, prUrl }
 export async function runReleasePr({ repo, title, tagPrefix, branchPrefix, baseBranch, date, token, fetchImpl = globalThis.fetch }) {
-  // The gate runs twice by design: the workflow's plan step gates the job,
-  // and the orchestrator refuses to double-release even if a caller wires it
-  // wrong.
-  const releaseCommit = parseReleaseCommit({ title, tagPrefix })
-  if (releaseCommit.isRelease) return { action: "skip-release-commit" }
+  // The prefix checks run BEFORE the release-commit parse so a misconfigured
+  // caller refuses on its configuration, not on the commit's shape.
   try {
     checkTagPrefix(tagPrefix)
   } catch (error) {
@@ -182,28 +179,16 @@ export async function runReleasePr({ repo, title, tagPrefix, branchPrefix, baseB
   if (typeof branchPrefix !== "string" || branchPrefix === "" || branchPrefix.endsWith("/") === false) {
     throw new ReleasePrError("branch-prefix", "the release branch prefix must be non-empty and end in /", String(branchPrefix ?? null), "pass the scope's declared prefix, e.g. release/")
   }
+  // The gate runs twice by design: the workflow's plan step gates the job,
+  // and the orchestrator refuses to double-release even if a caller wires it
+  // wrong.
+  const releaseCommit = parseReleaseCommit({ title, tagPrefix })
+  if (releaseCommit.isRelease) return { action: "skip-release-commit" }
   if (typeof fetchImpl !== "function") {
     throw new ReleasePrError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
   }
-  const apiRoot = "https://api.github.com"
-  const get = async (path, what) => {
-    let response
-    try {
-      response = await fetchImpl(`${apiRoot}/repos/${repo}${path}`, { headers: ghHeaders(token) })
-    } catch (error) {
-      throw new ReleasePrError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
-    }
-    let body
-    try {
-      body = await response.json()
-    } catch (error) {
-      throw new ReleasePrError("api", `the ${what} request answered ${response.status} with an unparseable body (${error.message})`, path, "check the repository and the token scopes, then re-run")
-    }
-    if (!response.ok) {
-      throw new ReleasePrError("api", `the ${what} request answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository and the token scopes, then re-run")
-    }
-    return body
-  }
+  const makeError = (component, problem, input, remediation) => new ReleasePrError(component, problem, input, remediation)
+  const get = (path, what) => callApi({ repo, path, what, token, fetchImpl, makeError })
   // 1. the base branch's head commit (the release is measured against it)
   const baseRef = await get(`/git/ref/heads/${baseBranch}`, "base-branch read")
   const baseSha = baseRef?.object?.sha
@@ -244,28 +229,7 @@ export async function runReleasePr({ repo, title, tagPrefix, branchPrefix, baseB
     }
   }
   // 4. the plan (the shared tables; a structured skip when the range is empty)
-  const contentsRead = async (path) => {
-    let response
-    try {
-      response = await fetchImpl(`${apiRoot}/repos/${repo}/contents/${path}?ref=${baseSha}`, { headers: ghHeaders(token) })
-    } catch (error) {
-      throw new ReleasePrError("api", `the content read of ${path} failed (${error.message})`, path, "check the network and the token, then re-run")
-    }
-    if (response.status === 404) return null
-    let body
-    try {
-      body = await response.json()
-    } catch (error) {
-      throw new ReleasePrError("api", `the content read of ${path} answered ${response.status} with an unparseable body (${error.message})`, path, "check the repository and the token scopes, then re-run")
-    }
-    if (!response.ok) {
-      throw new ReleasePrError("api", `the content read of ${path} answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository and the token scopes, then re-run")
-    }
-    if (body?.encoding !== "base64" || typeof body?.content !== "string") {
-      throw new ReleasePrError("api", `the content read of ${path} carries no base64 content`, path, "the contents API answers base64 for small files; a larger file needs the blob API in a reviewed change")
-    }
-    return Buffer.from(body.content, "base64").toString("utf8")
-  }
+  const contentsRead = (path) => contentsFile({ repo, path, ref: baseSha, token, fetchImpl, makeError })
   const packageJson = await contentsRead("package.json")
   if (packageJson === null) {
     throw new ReleasePrError("version-file", "package.json does not exist on the base branch", "package.json", "the estate repos release through package.json's version; a repository without one is not a release-kit caller")
@@ -292,19 +256,25 @@ export async function runReleasePr({ repo, title, tagPrefix, branchPrefix, baseB
   if (existing !== null && existing !== undefined) {
     return { action: "pr-exists", branch, tag: plan.tag, nextVersion: plan.nextVersion, publish: published.action, prNumber: existing.number, prUrl: existing.html_url ?? null }
   }
-  const created = await fetchImpl(`${apiRoot}/repos/${repo}/pulls`, {
-    method: "POST",
-    headers: ghHeaders(token),
-    body: JSON.stringify({ title: `chore(release): ${plan.tag}`, head: branch, base: baseBranch, body: releasePrBody({ plan, sinceTag: sinceTag?.name ?? null, entries }) }),
-  })
+  // callApi carries the transport; the 422 race keeps its own remediation
+  // (an open PR for the branch is the release, never a second PR).
   let createdBody
   try {
-    createdBody = await created.json()
+    createdBody = await callApi({
+      repo,
+      path: "/pulls",
+      what: "pull-request create",
+      method: "POST",
+      body: { title: `chore(release): ${plan.tag}`, head: branch, base: baseBranch, body: releasePrBody({ plan, sinceTag: sinceTag?.name ?? null, entries }) },
+      token,
+      fetchImpl,
+      makeError,
+    })
   } catch (error) {
-    throw new ReleasePrError("api", `the pull-request create answered ${created.status} with an unparseable body (${error.message})`, "/pulls", "check the repository and the token scopes, then re-run")
-  }
-  if (!created.ok) {
-    throw new ReleasePrError("api", `the pull-request create answered ${created.status} (${createdBody.message ?? "no message"})`, "/pulls", "a 422 with the PR already open is the pr-exists path's race: re-run the job, the existing PR is the release")
+    if (error instanceof ReleasePrError && /answered 422/.test(error.message)) {
+      throw new ReleasePrError("api", error.problem, error.input, "a 422 with the PR already open is the pr-exists path's race: re-run the job, the existing PR is the release")
+    }
+    throw error
   }
   return { action: "pr-created", branch, tag: plan.tag, nextVersion: plan.nextVersion, publish: published.action, prNumber: createdBody.number, prUrl: createdBody.html_url ?? null }
 }
@@ -329,7 +299,10 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, writeOutputFi
   const output = value("--output")
   try {
     if (repo === undefined || title === undefined || tagPrefix === undefined || date === undefined) {
-      throw new ReleasePrError("api", "a required argument is missing (--repo, --title, --tag-prefix, --date)", "(arguments)", "pass --repo OWNER/REPO --title \"$COMMIT_TITLE\" --tag-prefix <prefix> --branch-prefix <prefix> --base-branch <branch> --date YYYY-MM-DD")
+      throw new ReleasePrError("input", "a required argument is missing (--repo, --title, --tag-prefix, --date)", "(arguments)", "pass --repo OWNER/REPO --title \"$COMMIT_TITLE\" --tag-prefix <prefix> --branch-prefix <prefix> --base-branch <branch> --date YYYY-MM-DD")
+    }
+    if (!token) {
+      throw new ReleasePrError("token", "the RELEASE_KIT_TOKEN environment is empty (the release PR writes branches, commits and pull requests)", "export RELEASE_KIT_TOKEN (a token with contents read/write and pull-requests write on the repository)")
     }
     const result = await runReleasePr({
       repo,

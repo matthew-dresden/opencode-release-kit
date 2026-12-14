@@ -21,7 +21,7 @@
 import { pathToFileURL } from "node:url"
 
 import { parseVersion } from "./conventional-commit.mjs"
-import { ghHeaders, walkPages } from "./github-api.mjs"
+import { callApi, walkPages } from "./github-api.mjs"
 import { TAG_PREFIX_PATTERN } from "./tag-release.mjs"
 
 // Typed error: names the component, the failing input, and the remediation.
@@ -111,24 +111,8 @@ export async function resolvePreviousReleaseTag({ repo, afterTag, tagPrefix, tok
   if (typeof fetchImpl !== "function") {
     throw new PreviousReleaseTagError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
   }
-  const get = async (path, what) => {
-    let response
-    try {
-      response = await fetchImpl(`https://api.github.com/repos/${repo}${path}`, { headers: ghHeaders(token) })
-    } catch (error) {
-      throw new PreviousReleaseTagError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
-    }
-    let body
-    try {
-      body = await response.json()
-    } catch (error) {
-      throw new PreviousReleaseTagError("api", `the ${what} request answered ${response.status} with an unparseable body (${error.message})`, path, "check the repository and the token scopes, then re-run")
-    }
-    if (!response.ok) {
-      throw new PreviousReleaseTagError("api", `the ${what} request answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository and the token scopes, then re-run")
-    }
-    return body
-  }
+  const makeError = (component, problem, input, remediation) => new PreviousReleaseTagError(component, problem, input, remediation)
+  const get = (path, what) => callApi({ repo, path, what, token, fetchImpl, makeError })
   const entries = await walkPages({
     get: (path) => get(`/tags${path}`, "tags"),
     firstPath: "",
@@ -153,7 +137,10 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, writeOutputFi
   const output = value("--output")
   try {
     if (repo === undefined || afterTag === undefined || tagPrefix === undefined) {
-      throw new PreviousReleaseTagError("tag-parse", "a required argument is missing (--repo, --after-tag, --tag-prefix)", "(arguments)", "pass --repo OWNER/REPO --after-tag <new tag> --tag-prefix <prefix>")
+      throw new PreviousReleaseTagError("input", "a required argument is missing (--repo, --after-tag, --tag-prefix)", "(arguments)", "pass --repo OWNER/REPO --after-tag <new tag> --tag-prefix <prefix>")
+    }
+    if (!process.env.RELEASE_KIT_TOKEN) {
+      throw new PreviousReleaseTagError("token", "the RELEASE_KIT_TOKEN environment is empty (the tags listing rides the API)", "export RELEASE_KIT_TOKEN (a token with contents read on the repository); the dry run needs no token")
     }
     const tag = await resolvePreviousReleaseTag({ repo, afterTag, tagPrefix, token: process.env.RELEASE_KIT_TOKEN, fetchImpl })
     process.stdout.write(`${tag ?? ""}\n`)

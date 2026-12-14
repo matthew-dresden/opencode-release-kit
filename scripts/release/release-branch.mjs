@@ -27,7 +27,7 @@
 
 import { pathToFileURL } from "node:url"
 
-import { ghHeaders } from "./github-api.mjs"
+import { callApi, contentsFile, ghHeaders } from "./github-api.mjs"
 
 const BRANCH_PATTERN = /^(?!-)[^\s~^:?*[\\\x00-\x1f]{1,200}$/
 const SHA_PATTERN = /^[0-9a-f]{40}$/
@@ -71,27 +71,11 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
   if (typeof fetchImpl !== "function") {
     throw new ReleaseBranchError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
   }
-  const call = async (path, what, options) => {
-    let response
-    try {
-      response = await fetchImpl(`https://api.github.com/repos/${repo}${path}`, { headers: ghHeaders(token), ...options })
-    } catch (error) {
-      throw new ReleaseBranchError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
-    }
-    let body
-    try {
-      body = await response.json()
-    } catch (error) {
-      throw new ReleaseBranchError("api", `the ${what} request answered ${response.status} with an unparseable body (${error.message})`, path, "check the repository, the token scopes and the shas, then re-run")
-    }
-    if (!response.ok) {
-      throw new ReleaseBranchError("api", `the ${what} request answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository, the token scopes and the shas, then re-run")
-    }
-    return body
-  }
+  const makeError = (component, problem, input, remediation) => new ReleaseBranchError(component, problem, input, remediation)
+  const call = (path, what, { method = "GET", body } = {}) => callApi({ repo, path, what, method, body, token, fetchImpl, makeError })
   const readRef = async () => {
     try {
-      const ref = await call(`/git/ref/heads/${branch}`, "branch-ref read", { method: "GET" })
+      const ref = await call(`/git/ref/heads/${branch}`, "branch-ref read")
       return ref?.object?.sha ?? null
     } catch (error) {
       if (/answered 404/.test(error.message)) return null
@@ -101,28 +85,7 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
   // fileContentAt - the file's content at a ref, or null when the file does
   // not exist there (the comparison below treats absent as different from
   // any content; a release never deletes files).
-  const fileContentAt = async (ref, path) => {
-    let response
-    try {
-      response = await fetchImpl(`https://api.github.com/repos/${repo}/contents/${path}?ref=${ref}`, { headers: ghHeaders(token) })
-    } catch (error) {
-      throw new ReleaseBranchError("api", `the content read of ${path} failed (${error.message})`, path, "check the network and the token, then re-run")
-    }
-    if (response.status === 404) return null
-    let body
-    try {
-      body = await response.json()
-    } catch (error) {
-      throw new ReleaseBranchError("api", `the content read of ${path} answered ${response.status} with an unparseable body (${error.message})`, path, "check the repository and the token scopes, then re-run")
-    }
-    if (!response.ok) {
-      throw new ReleaseBranchError("api", `the content read of ${path} answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository and the token scopes, then re-run")
-    }
-    if (body?.encoding !== "base64" || typeof body?.content !== "string") {
-      throw new ReleaseBranchError("api", `the content read of ${path} carries no base64 content`, path, "the contents API answers base64 for small files; a larger file needs the blob API in a reviewed change")
-    }
-    return Buffer.from(body.content, "base64").toString("utf8")
-  }
+  const fileContentAt = (ref, path) => contentsFile({ repo, path, ref, token, fetchImpl, makeError })
   const contentsEqualAt = async (ref) => {
     for (const file of files) {
       if ((await fileContentAt(ref, file.path)) !== file.content) return false
@@ -153,24 +116,24 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
   const baseForTree = existingTipSha === null ? await commitTreeOf(baseSha, "base commit read") : await commitTreeOf(existingTipSha, "tip commit read")
   const blobShas = []
   for (const file of files) {
-    const blob = await call("/git/blobs", "blob create", { method: "POST", body: JSON.stringify({ content: file.content, encoding: "utf-8" }) })
+    const blob = await call("/git/blobs", "blob create", { method: "POST", body: { content: file.content, encoding: "utf-8" } })
     blobShas.push({ path: file.path, mode: "100644", type: "blob", sha: blob.sha })
   }
-  const newTree = await call("/git/trees", "tree create", { method: "POST", body: JSON.stringify({ base_tree: baseForTree, tree: blobShas }) })
+  const newTree = await call("/git/trees", "tree create", { method: "POST", body: { base_tree: baseForTree, tree: blobShas } })
   const parents = existingTipSha === null ? [baseSha] : existingTipSha === baseSha ? [existingTipSha] : [existingTipSha, baseSha]
-  const commit = await call("/git/commits", "commit create", { method: "POST", body: JSON.stringify({ message, tree: newTree.sha, parents }) })
+  const commit = await call("/git/commits", "commit create", { method: "POST", body: { message, tree: newTree.sha, parents } })
   const newSha = commit.sha
   if (typeof newSha !== "string" || SHA_PATTERN.test(newSha) === false) {
     throw new ReleaseBranchError("api", "the created commit carries no usable sha", String(newSha), "check the repository and the token scopes, then re-run")
   }
   if (existingTipSha === null) {
-    await call("/git/refs", "branch-ref create", { method: "POST", body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: newSha }) })
+    await call("/git/refs", "branch-ref create", { method: "POST", body: { ref: `refs/heads/${branch}`, sha: newSha } })
     return { action: "created", branch, commitSha: newSha }
   }
   // force is never set: the update is a fast-forward by construction (the
   // new commit's parents name the tip). The re-read below is the lost-race
   // check the plain push's lease would give.
-  await call(`/git/refs/heads/${branch}`, "branch-ref update", { method: "PATCH", body: JSON.stringify({ sha: newSha, force: false }) })
+  await call(`/git/refs/heads/${branch}`, "branch-ref update", { method: "PATCH", body: { sha: newSha, force: false } })
   const reread = await readRef()
   if (reread !== newSha) {
     throw new ReleaseBranchError(

@@ -2,14 +2,14 @@
 # reusable workflow. A caller wires it to its default branch's push and pins
 # it by this file's full 40-hex commit SHA (see the README, "Using the kit
 # from another repository"); GitHub executes the pinned copy, and the caller
-# passes THAT SAME SHA as the required kit-ref input, so the checked-out
-# release scripts always match the workflow the caller invoked. The
-# duplication is deliberate and guarded: the caller's shape test refuses any
-# head where the uses pin and the kit-ref input disagree, so Dependabot's
-# pin bumps fail loud until the input rides along. (The job.workflow_sha
-# self-identity would remove the duplication, but actionlint - the estate's
-# own required check - does not know those context properties yet, and
-# suppressing its findings is never an option.)
+# must pass THAT SAME SHA as the required kit-ref input, so the checked-out
+# release scripts match the workflow the caller invoked. The duplication is
+# deliberate and its guard is a caller-wiring requirement: the caller must
+# ship a shape test that refuses any head where the uses pin and the kit-ref
+# input disagree, so Dependabot's pin bumps fail loud until the input rides
+# along. (The job.workflow_sha self-identity would remove the duplication,
+# but actionlint - the estate's own required check - does not know those
+# context properties yet, and suppressing its findings is never an option.)
 #
 # The two arms of one release:
 #   - release-pr (every push that is NOT a release commit): the conventional
@@ -40,7 +40,7 @@ on:
   workflow_call:
     inputs:
       kit-ref:
-        description: "the full 40-hex commit SHA this workflow file is pinned at - the same SHA the caller's uses: names (required; the caller's shape test pins the equality)"
+        description: "the full 40-hex commit SHA this workflow file is pinned at - the same SHA the caller's uses: names (required; the caller must ship a shape test pinning the equality)"
         type: string
         required: true
       tag-prefix:

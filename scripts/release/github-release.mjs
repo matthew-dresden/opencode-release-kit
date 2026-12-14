@@ -15,7 +15,7 @@
 
 import { pathToFileURL } from "node:url"
 
-import { ghHeaders } from "./github-api.mjs"
+import { callApi } from "./github-api.mjs"
 import { TAG_PREFIX_PATTERN } from "./tag-release.mjs"
 
 // Typed error: names the component, the failing input, and the remediation.
@@ -54,24 +54,8 @@ export async function createGithubRelease({ repo, tag, body, token, fetchImpl = 
   if (typeof fetchImpl !== "function") {
     throw new GithubReleaseError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
   }
-  const call = async (path, what, options) => {
-    let response
-    try {
-      response = await fetchImpl(`https://api.github.com/repos/${repo}${path}`, { headers: ghHeaders(token), ...options })
-    } catch (error) {
-      throw new GithubReleaseError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
-    }
-    let payload
-    try {
-      payload = await response.json()
-    } catch (error) {
-      throw new GithubReleaseError("api", `the ${what} request answered ${response.status} with an unparseable body (${error.message})`, path, "check the repository and the token scopes, then re-run")
-    }
-    if (!response.ok) {
-      throw new GithubReleaseError("api", `the ${what} request answered ${response.status} (${payload.message ?? "no message"})`, path, "check the repository, the tag and the token scopes, then re-run")
-    }
-    return payload
-  }
+  const makeError = (component, problem, input, remediation) => new GithubReleaseError(component, problem, input, remediation)
+  const call = (path, what, { method = "GET", body } = {}) => callApi({ repo, path, what, method, body, token, fetchImpl, makeError })
   let existing
   try {
     existing = await call(`/releases/tags/${tag}`, "release read", { method: "GET" })
@@ -82,7 +66,7 @@ export async function createGithubRelease({ repo, tag, body, token, fetchImpl = 
   if (existing !== null && existing !== undefined) {
     return { action: "exists", url: existing.html_url ?? null }
   }
-  const release = await call("/releases", "release create", { method: "POST", body: JSON.stringify({ tag_name: tag, name: tag, body }) })
+  const release = await call("/releases", "release create", { method: "POST", body: { tag_name: tag, name: tag, body } })
   return { action: "created", url: release?.html_url ?? null }
 }
 
@@ -91,7 +75,7 @@ export async function createGithubRelease({ repo, tag, body, token, fetchImpl = 
 // on stdout as one line and, with --output, in a GITHUB_OUTPUT-style file
 // (release-url=...). Typed refusals on stderr with exit 1.
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href
-export async function runCli(argv, { fetchImpl = globalThis.fetch, readNotesFile, writeOutputFile } = {}) {
+export async function runCli(argv, { fetchImpl = globalThis.fetch, readNotesFile, writeOutputFile, token: tokenOverride } = {}) {
   const value = (flag) => {
     const at = argv.indexOf(flag)
     return at === -1 || at + 1 >= argv.length ? undefined : argv[at + 1]
@@ -102,11 +86,15 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, readNotesFile
   const output = value("--output")
   try {
     if (repo === undefined || tag === undefined || notesFile === undefined) {
-      throw new GithubReleaseError("api", "a required argument is missing (--repo, --tag, --notes-file)", "(arguments)", "pass --repo OWNER/REPO --tag <release tag> --notes-file <file release-notes.mjs --out wrote>")
+      throw new GithubReleaseError("input", "a required argument is missing (--repo, --tag, --notes-file)", "(arguments)", "pass --repo OWNER/REPO --tag <release tag> --notes-file <file release-notes.mjs --out wrote>")
+    }
+    const token = tokenOverride ?? process.env.RELEASE_KIT_TOKEN
+    if (!token) {
+      throw new GithubReleaseError("token", "the RELEASE_KIT_TOKEN environment is empty (publishing a release writes to the GitHub API)", "export RELEASE_KIT_TOKEN (a token with contents read/write on the repository)")
     }
     const reader = readNotesFile ?? (await defaultNotesReader())
     const body = reader(notesFile)
-    const result = await createGithubRelease({ repo, tag, body, token: process.env.RELEASE_KIT_TOKEN, fetchImpl })
+    const result = await createGithubRelease({ repo, tag, body, token, fetchImpl })
     process.stdout.write(`${result.url ?? ""}\n`)
     if (output !== undefined) {
       const writer = writeOutputFile ?? (await defaultOutputWriter())

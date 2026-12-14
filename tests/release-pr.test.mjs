@@ -53,6 +53,31 @@ describe("planRelease (the max-bump plan over the commit range)", () => {
     );
   });
 
+  it("refuses a branch prefix without its trailing slash, typed", async () => {
+    const shaM = sha("a");
+    const { fetchImpl } = fakeApi([[`GET /git/ref/heads/main`, ok({ object: { sha: shaM } })]]);
+    await assert.rejects(
+      () => runReleasePr({ ...RUN, branchPrefix: "release", fetchImpl }),
+      (error) => {
+        assert.ok(error instanceof ReleasePrError);
+        assert.match(error.message, /^release-pr branch-prefix: /);
+        assert.match(error.message, /remediation=pass the scope's declared prefix/);
+        return true;
+      },
+    );
+  });
+
+  it("refuses a bad tag prefix, typed", async () => {
+    await assert.rejects(
+      () => runReleasePr({ ...RUN, tagPrefix: "", fetchImpl: async () => { throw new Error("no api call may happen"); } }),
+      (error) => {
+        assert.ok(error instanceof ReleasePrError);
+        assert.match(error.message, /^release-pr tag-prefix: /);
+        return true;
+      },
+    );
+  });
+
   it("refuses a non-conventional HEAD title, typed", () => {
     assert.throws(() => planRelease({ title: "not conventional", currentVersion: "1.2.3", tagPrefix: "v", commitSubjects: ["feat: ok"] }), /release-pr title: /);
   });
@@ -238,13 +263,29 @@ describe("runReleasePr (the orchestrator walk)", () => {
     assert.equal(record.filter((entry) => entry.method === "POST").length, 0);
   });
 
-  it("walks the commit list only back to the previous tag's commit", async () => {
+  it("walks the commit list only back to the previous tag's commit (the stop-at-tag check, not the short-page rule)", async () => {
     const { routes } = happyRoutes();
-    const { fetchImpl, record } = fakeApi(routes);
-    await runReleasePr({ ...RUN, fetchImpl });
-    // The commits route answers one page whose third entry is the tagged
-    // commit; a walk past it would ask for page 2. Assert it did not.
-    assert.equal(record.filter((entry) => entry.path.startsWith("/commits") && entry.path.includes("page=2")).length, 0);
+    // Replace the commits route with a FULL 100-entry page whose 50th entry
+    // is the tagged commit: only the stop-at-tag check can end the walk
+    // (the short-page rule never fires). The entries above the tag rank a
+    // minor bump; everything at or below the tag must stay out of the
+    // subjects or the plan would change.
+    const shaT = sha("3");
+    const hex = (ch, i) => ch.repeat(36) + String(i).padStart(4, "0");
+    const tagged = { sha: shaT, commit: { message: "chore(release): v1.2.3 (#5)" } };
+    const above = [
+      { sha: hex("f", 0), commit: { message: "feat: the headline (#7)" } },
+      ...Array.from({ length: 48 }, (_, i) => ({ sha: hex("c", i + 1), commit: { message: `docs: filler above ${i + 1} (#${1000 + i})` } })),
+    ];
+    const below = Array.from({ length: 50 }, (_, i) => ({ sha: hex("b", i), commit: { message: `chore: filler below ${i}` } }));
+    const page = [...above, tagged, ...below];
+    assert.equal(page.length, 100, "the fake must be a FULL page");
+    const routesWithFullPage = routes.map(([pattern, answer]) => (pattern.startsWith("GET /commits\\?sha=main") ? [pattern, ok(page)] : [pattern, answer]));
+    const { fetchImpl, record } = fakeApi(routesWithFullPage);
+    const result = await runReleasePr({ ...RUN, fetchImpl });
+    assert.equal(result.action, "pr-created");
+    assert.equal(result.tag, "v1.3.0", "the minor bump from the feat above the tag survives the full-page walk");
+    assert.equal(record.filter((entry) => entry.path.startsWith("/commits") && entry.path.includes("page=2")).length, 0, "the walk must end at the tagged commit, never walk past it");
   });
 
   it("answers pr-exists without creating a second PR", async () => {
