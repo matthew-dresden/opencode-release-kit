@@ -564,13 +564,13 @@ describe("checkRepository: composite actions under .github and case-insensitive 
     writeRepoFile(dir, ".github/workflows/BADSHELL.YML", workflow({ runStep: "- name: bad\n        run: echo hi" }));
     writeRepoFile(dir, ".github/workflows/Deploy.Yaml", workflow());
     assert.deepEqual(located(checkRepository(dir)), ["BADSHELL.YML:missing-shell"]);
-    assert.deepEqual(listWorkflowFiles(dir), ["BADSHELL.YML", "Deploy.Yaml", "actionlint.yml", "ci.yml", "codeql.yml", "release.yml", "security.yml", "verdict-gate-demo.yml"]);
+    assert.deepEqual(listWorkflowFiles(dir), ["BADSHELL.YML", "Deploy.Yaml", "actionlint.yml", "ci.yml", "codeql.yml", "mutation-report.yml", "release.yml", "security.yml", "verdict-gate-demo.yml"]);
   });
 
   it("does not list names that merely contain a workflow extension", () => {
     const dir = scratchRepo();
     for (const name of ["x.yml.bak", "yml", "yaml", "x.YML.bak", "ci.ymll"]) writeRepoFile(dir, `.github/workflows/${name}`, "x");
-    assert.deepEqual(listWorkflowFiles(dir), ["actionlint.yml", "ci.yml", "codeql.yml", "release.yml", "security.yml", "verdict-gate-demo.yml"]);
+    assert.deepEqual(listWorkflowFiles(dir), ["actionlint.yml", "ci.yml", "codeql.yml", "mutation-report.yml", "release.yml", "security.yml", "verdict-gate-demo.yml"]);
   });
 });
 

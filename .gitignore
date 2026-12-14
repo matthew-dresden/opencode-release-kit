@@ -1,4 +1,5 @@
 node_modules/
+reports/
 *.tgz
 .DS_Store
 __pycache__/

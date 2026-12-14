@@ -4,7 +4,7 @@ Shared, tested release and merge-gate automation for the opencode plugin reposit
 
 ## Status
 
-This repository ships the foundation (governance files, the repo's own CI, the secret-scanning kit, the PR-title and version-immutability checks, a tested policy gate over workflows and governance files) plus the release-kit units: the **verdict gate** composite action (the dual-gate merge discipline as a required check), the **release scripts** (conventional-commit PR title to semver bump/tag/release notes, immutable tags), the **release workflow** (the reusable App-bot flow: release PR from conventional commits, tag + GitHub release with generated notes), and the **CloudFormation template** for the OIDC-to-SSM role (template only; deploying it is a separate, owner-gated step).
+This repository ships the foundation (governance files, the repo's own CI, the secret-scanning kit, the PR-title and version-immutability checks, a tested policy gate over workflows and governance files) plus the release-kit units: the **verdict gate** composite action (the dual-gate merge discipline as a required check), the **release scripts** (conventional-commit PR title to semver bump/tag/release notes, immutable tags), the **release workflow** (the reusable App-bot flow: release PR from conventional commits, tag + GitHub release with generated notes), the **mutation report** (the reusable advisory StrykerJS score per pull request, AzDO #2963), and the **CloudFormation template** for the OIDC-to-SSM role (template only; deploying it is a separate, owner-gated step).
 
 **Planned, not present yet** (later changes add them; nothing below exists in the tree today):
 
@@ -12,7 +12,7 @@ This repository ships the foundation (governance files, the repo's own CI, the s
 - mechanical dependency markers,
 - post-merge validation,
 - provenance,
-- mutation reports.
+- the mutation report's phase 2 (the minimum kill-rate gate - it flips per caller repository once scores stabilize; see [The mutation report](#the-mutation-report)).
 
 ## Layout
 
@@ -28,7 +28,7 @@ This repository ships the foundation (governance files, the repo's own CI, the s
 | `tests/` | present | `node:test` suites (behavior tests, including negative fixtures and refusal matrices) |
 | `ci/` | present | python 3 stdlib modules: PR-title validation, version immutability |
 | `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (pushed-range baselined scan, AzDO 2982) |
-| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared), and the release workflow (`.github/workflows/release.yml`, the reusable App-bot flow callers invoke) |
+| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared), the release workflow (`.github/workflows/release.yml`, the reusable App-bot flow callers invoke), and the mutation report (`.github/workflows/mutation-report.yml`, the reusable advisory StrykerJS report callers invoke, AzDO #2963) |
 | `actions/` | present | composite actions (the policy scans every `action.yml` under it; only composite actions are accepted) |
 | `infra/` | present | CloudFormation templates |
 
@@ -71,7 +71,7 @@ jobs:
 
 Every violation is one typed line `verdict-gate <component>: <problem>; input=<safe input>; remediation=<action>` - the input segment carries only safe values (the PR number, check names, logins, sha prefixes, the API path; never a token) - and fails the run with exit 1. The module (`verdict-gate.mjs`) is tested through an injected fetch - the refusal matrix (no marker, undeclared writer, wrong head, missing/pending/failed checks, closed PR, API failures, pagination) never reaches the network.
 
-This repository's own CI demonstrates the gate on its own pull requests: `.github/workflows/verdict-gate-demo.yml` calls the local `./actions/verdict-gate` (so the demo exercises the action code of the current head), lists the kit's pull-request checks as its `required-checks`, and skips until the owner declares `RELEASE_JUDGE_BOT_LOGIN`. It is a non-required job; the gate binds when the owner marks it required in branch protection. Consumer repositories wire the pinned cross-repository caller instead (see the caller workflows of the opencode-* plugin repositories).
+This repository's own CI demonstrates the gate on its own pull requests: `.github/workflows/verdict-gate-demo.yml` calls the local `./actions/verdict-gate` (so the demo exercises the action code of the current head), lists the kit's pull-request checks as its `required-checks` (the advisory mutation-report check is a documented exclusion - see [The mutation report](#the-mutation-report)), and skips until the owner declares `RELEASE_JUDGE_BOT_LOGIN`. It is a non-required job; the gate binds when the owner marks it required in branch protection. Consumer repositories wire the pinned cross-repository caller instead (see the caller workflows of the opencode-* plugin repositories).
 
 ## The release scripts
 
@@ -112,6 +112,34 @@ The release-commit parse both arms read lives in `scripts/release/release-commit
 
 **Caller wiring requirements** (the tag arm acts on any push to the base branch whose commit subject parses as a release commit, so the caller's branch settings are part of the security boundary): the caller must protect its base branch (pull requests required, for the release bot and humans alike) and apply tag-protection rulesets matching its release-tag grammar, so a direct push of a release commit cannot trigger the tag arm outside the reviewed release-PR path; it must ship the shape test pinning the `uses:` pin and the `kit-ref` input together; and it passes its existing App credentials as the named secrets - the kit's workflow holds none of its own.
 
+## The mutation report
+
+The mutation report (AzDO #2963, phase 1) is the kit's reusable StrykerJS CI report: every pull request gets a mutation score, a surviving-mutant table in the job summary, and the full JSON/HTML report pair as the `mutation-report` artifact. The run is **advisory by contract**: `thresholds.break` is `null` in the caller's `stryker.config.json`, so a low score never fails the job, and the check is not in any caller's verdict-gate `required-checks` list. Phase 2 of the AzDO item (a minimum kill-rate gate) flips per repo by setting `break` in that repo's config and adding the check name to its `required-checks` - both after scores stabilize, never before.
+
+The goal is concrete: end the judge-by-judge survivor discovery loop. Instead of each judge panel manually probing whether a survived-mutant class exists, the run enumerates the surviving mutants automatically, per pull request, at the head.
+
+Caller wiring requirements (all three are caller-repo files; the workflow reads nothing else):
+
+- `stryker.config.json` at the caller's root: `testRunner: "command"`, `thresholds.break: null`, both reporters under `reports/mutation/`.
+- a `test:mutation` npm script whose command is the mutation run's test suite, with `commandRunner.command` set to `npm run test:mutation`. The suite is the caller's fast logic tests, not the whole `npm test`: the command runner executes the full command once per mutant, so a per-second process-spawning suite (repo-control scans, hook arms) would price the run out of CI - and the mutate surface and its test command must grow together (a file added to `mutate` without a suite that exercises it just buys false survivors). The kit's own `tests/mutation-report.test.mjs` pins the config/script equality and that pairing; mirror that shape test in the caller.
+- `@stryker-mutator/core` as a devDependency and a committed `package-lock.json` (the workflow installs with `npm ci --ignore-scripts`).
+
+The caller itself is a thin job pinned to this file's full 40-hex SHA, granting its job `contents: read` - exactly what the `mutation-report` job requests (the reusable-workflow nesting rule) - and restating that SHA as the required `kit-ref` input (the summary module belongs to the kit, so the workflow checks the kit out at that ref; the caller must ship a shape test that refuses any head where the `uses:` pin and the `kit-ref` input disagree - the release workflow's documented contract):
+
+```yaml
+jobs:
+  mutation-report:
+    uses: matthew-dresden/opencode-release-kit/.github/workflows/mutation-report.yml@<full-40-hex-sha> # kit main @ <ref or date of that main commit>
+    permissions:
+      contents: read
+    with:
+      kit-ref: <full-40-hex-sha> # the same SHA the uses: line above pins
+```
+
+The caller's own concurrency group must use a DISTINCT prefix from this workflow's `mutation-report-*` group (`mutation-report-caller-*` is the convention): the `workflow_call` context propagates the caller's `github.event`, so a nested run evaluates this file's group with the caller's pull request number, and a matching prefix deadlocks the run at load - GitHub cancels it with "a deadlock was detected ... between a top level workflow and 'mutation-report'" before any job exists.
+
+Dependabot bumps the action pins inside this workflow (`checkout`, `setup-node`, `upload-artifact`); the kit's own policy tests re-verify the SHA-plus-version-comment shape on every pull request, so a caller inherits the bumped pins only by moving its kit pin.
+
 ## The OIDC-to-SSM template
 
 `infra/oidc-github-app-ssm.yaml` is the CloudFormation template for the role GitHub Actions workflows assume (through the GitHub OIDC provider) to read the release kit's SSM parameters - the GitHub App credential material - without any stored secret. The trust boundary is pinned three ways: the OIDC provider ARN is a supplied parameter (never guessed), the audience is `sts.amazonaws.com`, and the subject must match the declared `repo:<owner>/<repo>:<ref>` patterns (comma-separated; every pattern pins the repository AND the ref or environment). The role's only grants are `ssm:GetParameter` and `ssm:GetParameters` on the declared path and its child parameters (the exact path and `<path>/*`; never a string-prefix wildcard, so a sibling like `/opencode-release-kit-other` stays unreadable). **The kit never deploys it**: creating the stack is an owner-gated step, and the caller repositories wire the role ARN through their own gated configuration.
@@ -121,9 +149,10 @@ The release-commit parse both arms read lives in `scripts/release/release-commit
 Requirements: node >= 20, python 3 (stdlib only), git, and [gitleaks](https://github.com/gitleaks/gitleaks) on `PATH` for the hooks (`brew install gitleaks`).
 
 ```sh
-npm ci               # installs the pinned dev dependency (yaml) and the git hooks
+npm ci               # installs the pinned dev dependencies (yaml, @stryker-mutator/core) and the git hooks
 npm test             # node --test over tests/
 npm run test:hooks   # hook and secret-scan tests (needs gitleaks)
+npm run mutation     # the local StrykerJS mutation report (advisory; ~23 min at concurrency 3; needs node >= 22.18 - the StrykerJS dependency tree's engines floor)
 npm run lint         # node --check over every .mjs file
 npm run check:license
 npm run check:workflows
@@ -148,6 +177,8 @@ Every pull request runs these checks (check names as emitted):
 | `actionlint` | actionlint over every workflow; always reports, no path filter |
 | `gitleaks secret scan` | baselined full-history gitleaks scan plus the hook tests |
 | `analyze (javascript-typescript)`, `analyze (actions)` | CodeQL |
+
+Also on every pull request, advisory (never a gate): the `mutation-report` check - the StrykerJS mutation score and surviving-mutant table (see [The mutation report](#the-mutation-report)).
 
 ### What the workflow policy enforces
 
@@ -210,7 +241,7 @@ The `workflow-policy` job in `ci.yml` hands the variable to the `npm run check:w
 
 Not enforced by the policy (convention, reviewed by hand): `set -euo pipefail` in multi-line scripts, `permissions: {}` as the specific top-level value, least privilege of each job's scopes beyond "no `write-all`", free GitHub features only. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-The only dependency is the pinned dev dependency `yaml` (used by the policy checks to parse workflows reliably); the kit has no runtime dependencies.
+The only dependencies are the pinned dev dependencies `yaml` (used by the policy checks to parse workflows reliably) and `@stryker-mutator/core` (the mutation report, [The mutation report](#the-mutation-report)); the kit has no runtime dependencies.
 
 ## Security
 
