@@ -14,7 +14,7 @@
 
 import { pathToFileURL } from "node:url"
 
-import { ghHeaders } from "./github-api.mjs"
+import { callApi } from "./github-api.mjs"
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/
 const COMPONENT = /^(0|[1-9]\d*)$/
@@ -96,7 +96,7 @@ if (isMain) {
     checkSha(sha)
     if (argv.includes("--execute")) {
       if (!process.env.RELEASE_KIT_TOKEN) {
-        throw new TagReleaseError("token", "the RELEASE_KIT_TOKEN environment is empty (--execute writes to the GitHub API)", "export RELEASE_KIT_TOKEN (a token with contents read/write on refs for the repository); the dry run needs no token")
+        throw new TagReleaseError("token", "the RELEASE_KIT_TOKEN environment is empty (--execute writes to the GitHub API)", "(the RELEASE_KIT_TOKEN environment)", "export RELEASE_KIT_TOKEN (a token with contents read/write on refs for the repository); the dry run needs no token")
       }
       const result = await createTagRef({ repo, tag, sha, token: process.env.RELEASE_KIT_TOKEN, fetchImpl: globalThis.fetch })
       console.log(`tag-release: OK (${result.action} ${result.tag} at ${result.sha.slice(0, 12)})`)
@@ -119,24 +119,8 @@ export async function createTagRef({ repo, tag, sha, token, fetchImpl = globalTh
   if (typeof fetchImpl !== "function") {
     throw new TagReleaseError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
   }
-  const call = async (path, what, options) => {
-    let response
-    try {
-      response = await fetchImpl(`https://api.github.com/repos/${repo}${path}`, { headers: ghHeaders(token), ...options })
-    } catch (error) {
-      throw new TagReleaseError("api", `the ${what} request failed (${error.message})`, path, "check the network and the token, then re-run")
-    }
-    let body
-    try {
-      body = await response.json()
-    } catch (error) {
-      throw new TagReleaseError("api", `the ${what} request answered ${response.status} with an unparseable body (${error.message})`, path, "check the repository, the token scopes and the commit sha, then re-run")
-    }
-    if (!response.ok) {
-      throw new TagReleaseError("api", `the ${what} request answered ${response.status} (${body.message ?? "no message"})`, path, "check the repository, the token scopes and the commit sha, then re-run")
-    }
-    return body
-  }
+  const makeError = (component, problem, input, remediation) => new TagReleaseError(component, problem, input, remediation)
+  const call = (path, what, { method = "GET", body } = {}) => callApi({ repo, path, what, method, body, token, fetchImpl, makeError })
   let existingRefSha = null
   try {
     const ref = await call(`/git/ref/tags/${tag}`, "tag-ref read", { method: "GET" })
@@ -147,6 +131,6 @@ export async function createTagRef({ repo, tag, sha, token, fetchImpl = globalTh
   }
   const plan = planTag({ tag, sha, existingRefSha })
   if (plan.action === "noop") return plan
-  await call("/git/refs", "tag-ref create", { method: "POST", body: JSON.stringify({ ref: `refs/tags/${tag}`, sha }) })
+  await call("/git/refs", "tag-ref create", { method: "POST", body: { ref: `refs/tags/${tag}`, sha } })
   return plan
 }

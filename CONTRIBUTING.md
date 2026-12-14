@@ -90,7 +90,7 @@ The runtime has no dependencies. The `yaml` dev dependency is pinned exactly and
 
 ## Releases
 
-`package.json` `version` is owned by release automation (the `version-immutability` check rejects manual edits). `CHANGELOG.md` will be generated from conventional commits by the planned release automation; until that lands it is a skeleton. Do not edit the version by hand.
+`package.json` `version` is owned by release automation (the `version-immutability` check rejects manual edits). The kit's release workflow (`.github/workflows/release.yml`, see the README) is the automation consumer repositories wire: conventional-commit PR titles rank to the next semver, the release PR carries the bump and the generated changelog block, and the merge is tagged immutably and published with generated notes. This repository does not yet wire the workflow to its own main (the caller wiring is a separate, reviewed change); until it does, `CHANGELOG.md` stays a skeleton. Do not edit the version by hand.
 
 ## Reporting vulnerabilities
 

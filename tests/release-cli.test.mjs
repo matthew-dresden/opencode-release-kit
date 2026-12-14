@@ -40,7 +40,7 @@ describe("the release-plan CLI (conventional-commit.mjs)", () => {
 });
 
 describe("the release-notes CLI (release-notes.mjs)", () => {
-  it("prints the block for a PR-list file", () => {
+  it("prints the block for a PR-list file, exactly once (the CLI must not execute twice)", () => {
     const dir = makeTempDir("release-notes-cli");
     const file = join(dir, "prs.json");
     writeRepoFile(dir, "prs.json", JSON.stringify([{ number: 7, title: "feat: add export command" }]));
@@ -48,9 +48,10 @@ describe("the release-notes CLI (release-notes.mjs)", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /## \[1\.3\.0\] - 2026-12-12/);
     assert.match(result.stdout, /- add export command \(#7\)/);
+    assert.equal((result.stdout.match(/## \[1\.3\.0\] - 2026-12-12/g) ?? []).length, 1, "one run, one block - a duplicated isMain bootstrap would print the block twice");
   });
 
-  it("prepends into a changelog file", () => {
+  it("prepends into a changelog file, exactly once (a duplicated run would prepend the block twice)", () => {
     const dir = makeTempDir("release-notes-cli-changelog");
     const prs = join(dir, "prs.json");
     writeRepoFile(dir, "prs.json", JSON.stringify([{ number: 7, title: "feat: add export command" }]));
@@ -60,6 +61,8 @@ describe("the release-notes CLI (release-notes.mjs)", () => {
     assert.equal(result.status, 0, result.stderr);
     const written = readFileSync(changelog, "utf8");
     assert.ok(written.includes("## [1.3.0] - 2026-12-12"), written);
+    assert.equal((written.match(/## \[1\.3\.0\] - 2026-12-12/g) ?? []).length, 1, "one run, one prepended block");
+    assert.equal((written.match(/# Changelog/g) ?? []).length, 1, "the house H1 stays singular");
   });
 
   it("refuses a missing date typed, exit 1", () => {
