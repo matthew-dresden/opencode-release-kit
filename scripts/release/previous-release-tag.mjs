@@ -140,7 +140,7 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, writeOutputFi
       throw new PreviousReleaseTagError("input", "a required argument is missing (--repo, --after-tag, --tag-prefix)", "(arguments)", "pass --repo OWNER/REPO --after-tag <new tag> --tag-prefix <prefix>")
     }
     if (!process.env.RELEASE_KIT_TOKEN) {
-      throw new PreviousReleaseTagError("token", "the RELEASE_KIT_TOKEN environment is empty (the tags listing rides the API)", "export RELEASE_KIT_TOKEN (a token with contents read on the repository); the dry run needs no token")
+      throw new PreviousReleaseTagError("token", "the RELEASE_KIT_TOKEN environment is empty (the tags listing rides the API)", "(the RELEASE_KIT_TOKEN environment)", "export RELEASE_KIT_TOKEN (a token with contents read on the repository)")
     }
     const tag = await resolvePreviousReleaseTag({ repo, afterTag, tagPrefix, token: process.env.RELEASE_KIT_TOKEN, fetchImpl })
     process.stdout.write(`${tag ?? ""}\n`)

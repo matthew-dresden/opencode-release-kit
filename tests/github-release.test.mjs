@@ -105,6 +105,6 @@ describe("the github-release CLI", () => {
     const result = await runCli(["--repo", "o/r", "--tag", "v1.3.0", "--notes-file", "/nonexistent/notes.md"], { token: "" });
     assert.equal(result.code, 1);
     assert.match(result.stderr, /^github-release token: /);
-    assert.match(result.stderr, /export RELEASE_KIT_TOKEN/);
+    assert.match(result.stderr, /remediation=export RELEASE_KIT_TOKEN/);
   });
 });

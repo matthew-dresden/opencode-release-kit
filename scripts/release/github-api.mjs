@@ -1,5 +1,7 @@
 // github-api.mjs - the one GitHub REST edge of the kit's scripts: the shared
-// headers, constants and page-walk used by the verdict gate
+// headers, constants, page-walk, single-call wrapper (callApi: fetch, parse,
+// typed refusal via the caller's makeError) and contents-API reader
+// (contentsFile: decoded utf-8 or null on 404) used by the verdict gate
 // (actions/verdict-gate/verdict-gate.mjs) and the release scripts
 // (scripts/release/*). Stdlib only, no network of its own: every call rides
 // the `get(path)` function the caller supplies (its fetch implementation is

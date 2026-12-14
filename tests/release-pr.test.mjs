@@ -343,3 +343,44 @@ describe("runReleasePr (the orchestrator walk)", () => {
     await assert.rejects(() => runReleasePr({ ...RUN, fetchImpl }), /release-pr api:.*502/);
   });
 });
+
+// The CLI face (the release workflow's release-PR step): exit codes, the
+// typed token preflight, the input-component refusal, and one happy-path
+// walk through the fake API. These pin what the module-level tests cannot:
+// runCli's own wiring (the token binding, the argv dispatch).
+describe("the release-pr CLI (runCli)", () => {
+  it("refuses an empty token with the typed preflight, before any call fires", async () => {
+    const { runCli } = await import("../scripts/release/release-pr.mjs");
+    let called = false;
+    const result = await runCli(["--repo", "o/r", "--title", "feat: ok", "--tag-prefix", "v", "--date", "2026-12-13"], {
+      token: "",
+      fetchImpl: async () => { called = true; throw new Error("no call may fire behind the preflight"); },
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^release-pr token: /);
+    assert.match(result.stderr, /remediation=export RELEASE_KIT_TOKEN/);
+    assert.equal(called, false, "the preflight must fire before any fetch");
+  });
+
+  it("refuses missing arguments with the input component, exit 1", async () => {
+    const { runCli } = await import("../scripts/release/release-pr.mjs");
+    const result = await runCli(["--repo", "o/r", "--tag-prefix", "v"], { token: "t", fetchImpl: async () => { throw new Error("no call"); } });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^release-pr input: /);
+    assert.match(result.stderr, /remediation=pass --repo OWNER\/REPO --title/);
+  });
+
+  it("walks the happy path end to end and prints one result line", async () => {
+    const { runCli } = await import("../scripts/release/release-pr.mjs");
+    const { routes } = happyRoutes();
+    const { fetchImpl, record } = fakeApi(routes);
+    const result = await runCli(
+      ["--repo", "o/r", "--title", "fix: a rider (#8)", "--tag-prefix", "v", "--branch-prefix", "release/", "--base-branch", "main", "--date", "2026-12-13"],
+      { token: "t", fetchImpl },
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /release-pr: pr-created v1\.3\.0 on release\/v1\.3\.0 \(PR #22\)/);
+    assert.equal(result.result.tag, "v1.3.0");
+    assert.equal(record.filter((entry) => entry.method === "POST" && entry.path === "/pulls").length, 1);
+  });
+});

@@ -181,7 +181,7 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, token = proce
     let entries
     if (repo !== undefined) {
       if (!token) {
-        throw new NotesError("token", "the RELEASE_KIT_TOKEN environment is empty (fetch mode reads the merged pull requests through the API)", "export RELEASE_KIT_TOKEN (a token with contents read on the repository); file mode needs no token")
+        throw new NotesError("token", "the RELEASE_KIT_TOKEN environment is empty (fetch mode reads the merged pull requests through the API)", "(the RELEASE_KIT_TOKEN environment)", "export RELEASE_KIT_TOKEN (a token with contents read on the repository); file mode needs no token")
       }
       const sinceTagRaw = value("--since-tag")
       entries = await fetchMergedPullRequests({ repo, sinceTag: sinceTagRaw === undefined || sinceTagRaw === "" ? null : sinceTagRaw, token, fetchImpl })

@@ -27,7 +27,7 @@
 
 import { pathToFileURL } from "node:url"
 
-import { callApi, contentsFile, ghHeaders } from "./github-api.mjs"
+import { callApi, contentsFile } from "./github-api.mjs"
 
 const BRANCH_PATTERN = /^(?!-)[^\s~^:?*[\\\x00-\x1f]{1,200}$/
 const SHA_PATTERN = /^[0-9a-f]{40}$/

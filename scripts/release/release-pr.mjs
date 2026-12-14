@@ -285,7 +285,7 @@ export async function runReleasePr({ repo, title, tagPrefix, branchPrefix, baseB
 // names a GITHUB_OUTPUT-style file (pr-number, branch, tag). The token is
 // the RELEASE_KIT_TOKEN environment (never an argv).
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href
-export async function runCli(argv, { fetchImpl = globalThis.fetch, writeOutputFile } = {}) {
+export async function runCli(argv, { fetchImpl = globalThis.fetch, token: tokenOverride, writeOutputFile } = {}) {
   const value = (flag) => {
     const at = argv.indexOf(flag)
     return at === -1 || at + 1 >= argv.length ? undefined : argv[at + 1]
@@ -297,12 +297,13 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, writeOutputFi
   const baseBranch = value("--base-branch")
   const date = value("--date")
   const output = value("--output")
+  const token = tokenOverride ?? process.env.RELEASE_KIT_TOKEN
   try {
     if (repo === undefined || title === undefined || tagPrefix === undefined || date === undefined) {
       throw new ReleasePrError("input", "a required argument is missing (--repo, --title, --tag-prefix, --date)", "(arguments)", "pass --repo OWNER/REPO --title \"$COMMIT_TITLE\" --tag-prefix <prefix> --branch-prefix <prefix> --base-branch <branch> --date YYYY-MM-DD")
     }
     if (!token) {
-      throw new ReleasePrError("token", "the RELEASE_KIT_TOKEN environment is empty (the release PR writes branches, commits and pull requests)", "export RELEASE_KIT_TOKEN (a token with contents read/write and pull-requests write on the repository)")
+      throw new ReleasePrError("token", "the RELEASE_KIT_TOKEN environment is empty (the release PR writes branches, commits and pull requests)", "(the RELEASE_KIT_TOKEN environment)", "export RELEASE_KIT_TOKEN (a token with contents read/write and pull-requests write on the repository)")
     }
     const result = await runReleasePr({
       repo,
@@ -311,7 +312,7 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, writeOutputFi
       branchPrefix: branchPrefix ?? "release/",
       baseBranch: baseBranch ?? "main",
       date,
-      token: process.env.RELEASE_KIT_TOKEN,
+      token,
       fetchImpl,
     })
     const line = result.action.startsWith("skip") ? `release-pr: skip (${result.action})` : `release-pr: ${result.action} ${result.tag} on ${result.branch} (PR #${result.prNumber})`

@@ -50,6 +50,27 @@ describe("previousReleaseTagFromNames (the pure pick over tag names)", () => {
   });
 });
 
+describe("the previous-release-tag CLI (runCli)", () => {
+  it("refuses an empty token with the typed preflight, before any call fires", async () => {
+    const { runCli } = await import("../scripts/release/previous-release-tag.mjs");
+    let called = false;
+    const result = await runCli(["--repo", "o/r", "--after-tag", "v1.3.0", "--tag-prefix", "v"], {
+      fetchImpl: async () => { called = true; throw new Error("no call may fire behind the preflight"); },
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^previous-release-tag token: /);
+    assert.match(result.stderr, /remediation=export RELEASE_KIT_TOKEN/);
+    assert.equal(called, false);
+  });
+
+  it("refuses missing arguments with the input component, exit 1", async () => {
+    const { runCli } = await import("../scripts/release/previous-release-tag.mjs");
+    const result = await runCli(["--repo", "o/r"], { fetchImpl: async () => { throw new Error("no call"); } });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^previous-release-tag input: /);
+  });
+});
+
 describe("resolvePreviousReleaseTag (the tags listing through an injected fetch)", () => {
   const tagsPage = (names) => async (url) => ({
     ok: true,

@@ -96,7 +96,7 @@ if (isMain) {
     checkSha(sha)
     if (argv.includes("--execute")) {
       if (!process.env.RELEASE_KIT_TOKEN) {
-        throw new TagReleaseError("token", "the RELEASE_KIT_TOKEN environment is empty (--execute writes to the GitHub API)", "export RELEASE_KIT_TOKEN (a token with contents read/write on refs for the repository); the dry run needs no token")
+        throw new TagReleaseError("token", "the RELEASE_KIT_TOKEN environment is empty (--execute writes to the GitHub API)", "(the RELEASE_KIT_TOKEN environment)", "export RELEASE_KIT_TOKEN (a token with contents read/write on refs for the repository); the dry run needs no token")
       }
       const result = await createTagRef({ repo, tag, sha, token: process.env.RELEASE_KIT_TOKEN, fetchImpl: globalThis.fetch })
       console.log(`tag-release: OK (${result.action} ${result.tag} at ${result.sha.slice(0, 12)})`)

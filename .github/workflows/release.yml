@@ -23,6 +23,13 @@
 #     from the merged pull requests (scripts/release/release-notes.mjs) and
 #     the GitHub release is published (scripts/release/github-release.mjs).
 #
+# CALLER WIRING REQUIREMENTS: the tag arm acts on any push whose commit
+# subject parses as a release commit, so the caller's own settings are part
+# of the security boundary - protect the base branch (pull requests required,
+# for the release bot and humans alike), apply tag-protection rulesets
+# matching the release-tag grammar, and ship the shape test pinning the
+# uses: pin and the kit-ref input together (see the README).
+#
 # Secrets: the workflow holds none of its own. The caller passes its
 # EXISTING GitHub App credentials (app-id, app-private-key) as named secrets;
 # the App token is minted at runtime with the least scopes the arm needs.

@@ -278,6 +278,16 @@ describe("the release-notes CLI fetch mode (runCli)", () => {
     cleanup();
   });
 
+  it("refuses an empty token in fetch mode with the typed preflight, before any call", async () => {
+    const { runCli } = await import("../scripts/release/release-notes.mjs");
+    let called = false;
+    const result = await runCli(["--repo", "o/r", "--since-tag", "", "--version", "0.1.0", "--date", "2026-12-13"], { fetchImpl: async () => { called = true; throw new Error("no call"); }, token: "" });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /^release-notes token: /);
+    assert.match(result.stderr, /remediation=export RELEASE_KIT_TOKEN/);
+    assert.equal(called, false, "the preflight must fire before any fetch");
+  });
+
   it("refuses a fetch failure typed, exit 1", async () => {
     const { runCli } = await import("../scripts/release/release-notes.mjs");
     const result = await runCli(["--repo", "o/r", "--since-tag", "", "--version", "0.1.0", "--date", "2026-12-13"], { fetchImpl: async () => { throw new Error("boom"); }, token: "t" });

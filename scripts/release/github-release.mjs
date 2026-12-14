@@ -90,7 +90,7 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, readNotesFile
     }
     const token = tokenOverride ?? process.env.RELEASE_KIT_TOKEN
     if (!token) {
-      throw new GithubReleaseError("token", "the RELEASE_KIT_TOKEN environment is empty (publishing a release writes to the GitHub API)", "export RELEASE_KIT_TOKEN (a token with contents read/write on the repository)")
+      throw new GithubReleaseError("token", "the RELEASE_KIT_TOKEN environment is empty (publishing a release writes to the GitHub API)", "(the RELEASE_KIT_TOKEN environment)", "export RELEASE_KIT_TOKEN (a token with contents read/write on the repository)")
     }
     const reader = readNotesFile ?? (await defaultNotesReader())
     const body = reader(notesFile)
