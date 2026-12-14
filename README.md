@@ -71,7 +71,7 @@ jobs:
 
 Every violation is one typed line `verdict-gate <component>: <problem>; input=<safe input>; remediation=<action>` - the input segment carries only safe values (the PR number, check names, logins, sha prefixes, the API path; never a token) - and fails the run with exit 1. The module (`verdict-gate.mjs`) is tested through an injected fetch - the refusal matrix (no marker, undeclared writer, wrong head, missing/pending/failed checks, closed PR, API failures, pagination) never reaches the network.
 
-This repository's own CI demonstrates the gate on its own pull requests: `.github/workflows/verdict-gate-demo.yml` calls the local `./actions/verdict-gate` (so the demo exercises the action code of the current head), lists the kit's pull-request checks as its `required-checks`, and skips until the owner declares `RELEASE_JUDGE_BOT_LOGIN`. It is a non-required job; the gate binds when the owner marks it required in branch protection. Consumer repositories wire the pinned cross-repository caller instead (see the caller workflows of the opencode-* plugin repositories).
+This repository's own CI demonstrates the gate on its own pull requests: `.github/workflows/verdict-gate-demo.yml` calls the local `./actions/verdict-gate` (so the demo exercises the action code of the current head), lists the kit's pull-request checks as its `required-checks` (the advisory mutation-report check is a documented exclusion - see [The mutation report](#the-mutation-report)), and skips until the owner declares `RELEASE_JUDGE_BOT_LOGIN`. It is a non-required job; the gate binds when the owner marks it required in branch protection. Consumer repositories wire the pinned cross-repository caller instead (see the caller workflows of the opencode-* plugin repositories).
 
 ## The release scripts
 
@@ -147,9 +147,10 @@ Dependabot bumps the action pins inside this workflow (`checkout`, `setup-node`,
 Requirements: node >= 20, python 3 (stdlib only), git, and [gitleaks](https://github.com/gitleaks/gitleaks) on `PATH` for the hooks (`brew install gitleaks`).
 
 ```sh
-npm ci               # installs the pinned dev dependency (yaml) and the git hooks
+npm ci               # installs the pinned dev dependencies (yaml, @stryker-mutator/core) and the git hooks
 npm test             # node --test over tests/
 npm run test:hooks   # hook and secret-scan tests (needs gitleaks)
+npm run mutation     # the local StrykerJS mutation report (advisory; ~23 min at concurrency 3)
 npm run lint         # node --check over every .mjs file
 npm run check:license
 npm run check:workflows
@@ -174,6 +175,8 @@ Every pull request runs these checks (check names as emitted):
 | `actionlint` | actionlint over every workflow; always reports, no path filter |
 | `gitleaks secret scan` | baselined full-history gitleaks scan plus the hook tests |
 | `analyze (javascript-typescript)`, `analyze (actions)` | CodeQL |
+
+Also on every pull request, advisory (never a gate): the `mutation-report` check - the StrykerJS mutation score and surviving-mutant table (see [The mutation report](#the-mutation-report)).
 
 ### What the workflow policy enforces
 
@@ -236,7 +239,7 @@ The `workflow-policy` job in `ci.yml` hands the variable to the `npm run check:w
 
 Not enforced by the policy (convention, reviewed by hand): `set -euo pipefail` in multi-line scripts, `permissions: {}` as the specific top-level value, least privilege of each job's scopes beyond "no `write-all`", free GitHub features only. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-The only dependency is the pinned dev dependency `yaml` (used by the policy checks to parse workflows reliably); the kit has no runtime dependencies.
+The only dependencies are the pinned dev dependencies `yaml` (used by the policy checks to parse workflows reliably) and `@stryker-mutator/core` (the mutation report, [The mutation report](#the-mutation-report)); the kit has no runtime dependencies.
 
 ## Security
 

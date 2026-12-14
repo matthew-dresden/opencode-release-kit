@@ -16,42 +16,60 @@
 # the check name to the caller's required-checks - both are per-repo
 # owner decisions, not this workflow's.
 #
-# The run needs three per-repo files (caller wiring requirements):
-#   - stryker.config.json at the repo root: testRunner "command",
+# The summary logic (score formula, survivor enumeration, markdown
+# escaping, append-mode write) lives in this repository under unit test
+# (scripts/mutation/mutation-summary.mjs -> tests/mutation-summary.test.mjs):
+# the workflow only wires thin steps, the release scripts' precedent. That
+# is why the run needs the KIT-REF input: the summary script belongs to THIS
+# repository, not the caller's checkout, so the workflow checks this repo
+# out at the exact commit the caller pinned and runs the module from there.
+#
+# CALLER WIRING REQUIREMENTS (all caller-repo files):
+#   - the caller pins this file by full 40-hex commit SHA and passes THAT
+#     SAME SHA as the required kit-ref input (the caller must ship a shape
+#     test that refuses any head where the uses pin and the kit-ref input
+#     disagree - a Dependabot pin bump that skips the input then fails loud;
+#     the release workflow's documented contract, and actionlint does not
+#     yet know the job.workflow_* self-identity context properties that
+#     would remove the duplication);
+#   - the caller grants its job contents: read, exactly what the
+#     mutation-report job requests (the reusable-workflow nesting rule);
+#   - the caller's own concurrency group uses a DISTINCT prefix from this
+#     workflow's "mutation-report-" group: the workflow_call context
+#     propagates the caller's github.event, so a nested run evaluates this
+#     file's group with the caller's pull request number, and a matching
+#     prefix deadlocks the run at load (GitHub cancels it: "a deadlock was
+#     detected ... between a top level workflow and 'mutation-report'",
+#     measured on the zai caller's first run);
+#   - stryker.config.json at the caller's root: testRunner "command",
 #     thresholds.break null, reports under reports/mutation/;
 #   - a "test:mutation" npm script the config delegates to via
 #     commandRunner.command "npm run test:mutation" (the kit's shape test
 #     pins the delegation and the suite/surface pairing);
 #   - @stryker-mutator/core as a devDependency with a committed
-#     package-lock.json (this workflow installs with npm ci).
-#
-# The caller pins this file by full 40-hex commit SHA (the caller's shape
-# test refuses an unpinned reference) and grants its job contents: read,
-# exactly what the mutation-report job requests (the reusable-workflow
-# nesting rule). Dependabot bumps the action pins inside this file; the
-# kit's own policy tests re-verify the SHA-plus-version-comment shape.
+#     package-lock.json (this workflow installs with npm ci). The run step
+#     invokes "npm run mutation", never a bare npx: on a mis-wired caller
+#     (missing devDependency) a non-interactive npx silently fetches
+#     @latest from the registry and runs it unpinned - masking exactly the
+#     install failure this workflow promises to make red; "npm run
+#     mutation" fails loud when the binary is not locally installed.
 #
 # Runtime envelope (measured on the spike runs at concurrency 3, the
 # hosted runner's effective worker count): zai 10.5 minutes, the kit's
 # narrowed pure-tested surface 23 minutes, srs 46.5 minutes (its
 # mutant-rich single source plus hang-style timeout mutants) - hence the
 # 60 minute timeout and the cancel-in-progress concurrency group.
-#
-# CALLER CONCURRENCY CONTRACT: the workflow_call context propagates the
-# caller's github.event, so a nested run evaluates this file's concurrency
-# group with the caller's pull request number. A caller whose own group
-# uses the same "mutation-report-" prefix therefore deadlocks its own run
-# at load (GitHub cancels it: "a deadlock was detected ... between a top
-# level workflow and 'mutation-report'", measured on the zai caller's
-# first run). Callers must use a distinct prefix (mutation-report-caller-*).
 name: Mutation Report
 
 on:
-  pull_request:
   workflow_call:
     inputs:
+      kit-ref:
+        description: "the full 40-hex commit SHA this workflow file is pinned at - the same SHA the caller's uses: names (required; the caller must ship a shape test pinning the equality)"
+        type: string
+        required: true
       node-version:
-        description: "the node version the mutation run executes on (the kit supports node >= 20)"
+        description: "the node major the mutation run executes on - the StrykerJS dependency tree needs >= 22.18 (engines '^22.18.0 || >= 24.11.0'), so the default 22 is the floor; do not pass 20"
         type: string
         default: "22"
 
@@ -72,9 +90,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: matthew-dresden/opencode-release-kit
+          ref: ${{ inputs.kit-ref }}
+          path: kit
+          persist-credentials: false
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ${{ inputs.node-version }}
+          node-version: ${{ inputs.node-version || '22' }}
 
       - name: Install pinned dev dependencies (no lifecycle scripts)
         shell: bash
@@ -82,59 +107,11 @@ jobs:
 
       - name: Mutation run (StrykerJS command runner, report-only via thresholds.break null)
         shell: bash
-        run: npx stryker run
+        run: npm run mutation
 
       - name: Publish the mutation score and the surviving mutants to the job summary
         shell: bash
-        run: |
-          node --input-type=commonjs <<'EOF'
-          const { readFileSync, writeFileSync } = require("node:fs");
-
-          const report = JSON.parse(readFileSync("reports/mutation/mutation.json", "utf8"));
-          if (!report.files || typeof report.files !== "object") {
-            throw new Error("the Stryker JSON report carries no files entry - the run is unusable");
-          }
-
-          const counts = {};
-          const survivors = [];
-          for (const [name, file] of Object.entries(report.files)) {
-            for (const mutant of file.mutants || []) {
-              counts[mutant.status] = (counts[mutant.status] || 0) + 1;
-              if (mutant.status === "Survived") {
-                survivors.push({
-                  name,
-                  line: mutant.location && mutant.location.start ? mutant.location.start.line : null,
-                  mutator: mutant.mutatorName || "unknown",
-                });
-              }
-            }
-          }
-          const get = (status) => counts[status] || 0;
-          const valid = get("Killed") + get("Timeout") + get("Survived") + get("NoCoverage");
-          if (valid === 0) {
-            throw new Error("the Stryker JSON report carries zero valid mutants - the run is unusable");
-          }
-          const detected = get("Killed") + get("Timeout");
-          const score = (100 * detected) / valid;
-
-          let md = "## Mutation report (StrykerJS, advisory)\n\n";
-          md += `**Mutation score: ${score.toFixed(2)}%** - ${detected} killed-or-timeout of ${valid} valid mutants\n\n`;
-          md += "| Status | Count |\n|---|---|\n";
-          for (const status of ["Killed", "Timeout", "Survived", "NoCoverage", "CompileError", "RuntimeError", "Ignored"]) {
-            if (get(status)) md += `| ${status} | ${get(status)} |\n`;
-          }
-          if (survivors.length > 0) {
-            const cap = 25;
-            md += `\n### Surviving mutants (${Math.min(cap, survivors.length)} of ${survivors.length} shown - the full list rides the mutation-report artifact)\n\n`;
-            md += "| File | Line | Mutator |\n|---|---|---|\n";
-            for (const survivor of survivors.slice(0, cap)) {
-              md += `| ${survivor.name} | ${survivor.line === null ? "?" : survivor.line} | ${survivor.mutator} |\n`;
-            }
-          }
-          md += "\nAdvisory by design (AzDO #2963 phase 1): `thresholds.break` is `null`, so a low score never fails this job and the check is not in the verdict gate's required list. The score becomes a required gate only after it stabilizes.\n";
-          writeFileSync(process.env.GITHUB_STEP_SUMMARY, md, { flag: "a" });
-          process.stdout.write(`mutation score: ${score.toFixed(2)}% (${survivors.length} surviving mutant(s))\n`);
-          EOF
+        run: node kit/scripts/mutation/mutation-summary.mjs reports/mutation/mutation.json
 
       - name: Upload the mutation reports (json + html) as an artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

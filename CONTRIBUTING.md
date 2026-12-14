@@ -63,7 +63,7 @@ cd opencode-release-kit
 npm ci
 ```
 
-`npm ci` installs the single pinned dev dependency and the git hooks (`core.hooksPath=githooks`); the hooks need gitleaks on `PATH`.
+`npm ci` installs the pinned dev dependencies (`yaml`, `@stryker-mutator/core`) and the git hooks (`core.hooksPath=githooks`); the hooks need gitleaks on `PATH`.
 
 ## Before opening or updating a PR
 
@@ -86,7 +86,7 @@ The `ci/` modules are python 3, standard library only (no dependencies, no virtu
 
 ## Dependencies
 
-The runtime has no dependencies. The `yaml` dev dependency is pinned exactly and updated through Dependabot PRs (`chore(deps)`, with a cooldown); adding another dependency needs a justification in the PR body, because dependency manifests are critical files.
+The runtime has no dependencies. The dev dependencies (`yaml`, `@stryker-mutator/core`) are pinned exactly and updated through Dependabot PRs (`chore(deps)`, with a cooldown); adding another dependency needs a justification in the PR body, because dependency manifests are critical files.
 
 ## Releases
 

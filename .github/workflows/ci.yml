@@ -133,3 +133,15 @@ jobs:
       - name: Version immutability (package.json version is release-automation-owned)
         shell: bash
         run: python3 -m ci.check_version_immutability --base-ref origin/main
+
+  mutation-report:
+    # The advisory mutation report on kit's own pull requests: the same
+    # reusable workflow the plugin repos call, self-called at this PR's
+    # head (the commit that carries both the workflow file and the summary
+    # module, so the kit-ref input is self-consistent). Never a required
+    # check - the advisory contract lives in the workflow's header.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mutation-report.yml
+    with:
+      kit-ref: ${{ github.event.pull_request.head.sha }}

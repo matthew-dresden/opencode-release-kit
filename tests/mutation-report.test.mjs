@@ -1,66 +1,112 @@
 // The mutation report's shape: the kit's reusable mutation-report workflow
-// (AzDO #2963 phase 1) plus the repo-local Stryker wiring, pinned by plain
-// file assertions in the house style - no mocks, no dependencies. Each test
-// reads the real committed files, so a score-failing threshold, a report
-// path drift, an unpinned action, a widened permission surface, or a
-// command/script drift between stryker.config.json and package.json fails
-// here before any caller pins the broken shape.
+// (AzDO #2963 phase 1) plus the repo-local Stryker wiring, pinned by parsed
+// YAML and plain file assertions in the house style - no mocks, no stubs.
+// Each test reads the real committed files, so an unpinned action, a widened
+// permission surface, an event expression inside a run script, a
+// score-failing threshold, a report-path drift, or a command/script drift
+// between stryker.config.json and package.json fails here before any caller
+// pins the broken shape. The summary logic itself is exercised by its own
+// behavior suite (tests/mutation-summary.test.mjs); this file pins that the
+// workflow DELEGATES to it rather than carrying inline logic.
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { describe, it } from "node:test"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { parse } from "yaml"
+import { REQUIRED_WORKFLOW_CHECKS } from "../scripts/workflow-policy.mjs"
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const workflowPath = join(repoRoot, ".github", "workflows", "mutation-report.yml")
-const workflow = readFileSync(workflowPath, "utf8")
+const workflowText = readFileSync(workflowPath, "utf8")
+const workflow = parse(workflowText)
 const config = JSON.parse(readFileSync(join(repoRoot, "stryker.config.json"), "utf8"))
 const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"))
 
-const PINNED_ACTION_LINES = [
-  /^      - uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1$/m,
-  /^      - uses: actions\/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7\.2\.0$/m,
-  /^        uses: actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\.0\.2$/m,
-]
+const CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+const SETUP_NODE_SHA = "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+const UPLOAD_ARTIFACT_SHA = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+
+const job = workflow.jobs["mutation-report"]
+const steps = job.steps
 
 describe("the Mutation Report workflow (AzDO #2963 phase 1, advisory)", () => {
-  it("rides both triggers: the kit's own pull requests and the workflow_call from plugin repos", () => {
-    assert.match(workflow, /^on:\n  pull_request:\n  workflow_call:\n    inputs:\n      node-version:/m)
+  it("is workflow_call-only: the kit's own pull requests ride the ci.yml caller, never a second trigger", () => {
+    assert.deepEqual(Object.keys(workflow.on ?? workflow[true] ?? {}), ["workflow_call"], "the reusable file carries exactly one trigger")
+    assert.equal(workflow.on.workflow_call.inputs["kit-ref"].required, true, "the kit-ref input is required: the summary script belongs to this repository")
+    assert.equal(workflow.on.workflow_call.inputs["node-version"].default, "22")
+    const ci = parse(readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8"))
+    assert.ok(ci.jobs["mutation-report"], "kit's own pull requests run the report through the ci.yml caller")
+    assert.equal(ci.jobs["mutation-report"].with["kit-ref"], "${{ github.event.pull_request.head.sha }}", "the kit's own caller passes its PR head - the same commit that carries the workflow and the script")
   })
 
-  it("stays least-privilege: empty workflow-level permissions, job-level contents: read only", () => {
-    assert.match(workflow, /^permissions: \{\}$/m)
-    assert.match(workflow, /^jobs:\n  mutation-report:\n    timeout-minutes: 60\n    permissions:\n      contents: read$/m)
-    assert.ok(!/write\b(?!s)/.test(workflow.split("steps:")[0].split("jobs:")[1] ?? ""), "no job requests a write scope")
-  })
-
-  it("pins every action to a full 40-hex sha with a version comment", () => {
-    for (const pin of PINNED_ACTION_LINES) {
-      assert.match(workflow, pin, `missing or drifted action pin: ${pin}`)
+  it("stays least-privilege: empty workflow-level permissions, and every job grants contents: read exactly", () => {
+    assert.deepEqual(workflow.permissions, {})
+    for (const [jobId, jobNode] of Object.entries(workflow.jobs)) {
+      assert.deepEqual(jobNode.permissions, { contents: "read" }, `job ${jobId} must grant exactly contents: read`)
     }
   })
 
-  it("checks out without persisting credentials", () => {
-    assert.match(workflow, /^        with:\n          persist-credentials: false$/m)
+  it("is not a branch-protection required check: the advisory contract is pinned against the policy constants", () => {
+    assert.equal(Object.hasOwn(REQUIRED_WORKFLOW_CHECKS, "mutation-report.yml"), false, "the report must never join the required-checks map (phase 2 is a later, per-repo owner decision)")
   })
 
-  it("runs Stryker with shell: bash and no event interpolation inside run scripts", () => {
-    assert.match(workflow, /^        shell: bash\n        run: npx stryker run$/m)
-    const runBlocks = [...workflow.matchAll(/run: \|(?:\n(?:          .*)|\n)?$|^        run: .+$/gm)].join("\n")
-    assert.ok(!runBlocks.includes("${{"), "no context expression may be interpolated into a run script")
+  it("pins every action to the ratified full 40-hex shas", () => {
+    const uses = steps.map((step) => step.uses).filter(Boolean)
+    assert.ok(uses.includes(`actions/checkout@${CHECKOUT_SHA}`), "checkout must ride the ratified pin")
+    assert.ok(uses.includes(`actions/setup-node@${SETUP_NODE_SHA}`), "setup-node must ride the ratified pin")
+    assert.ok(uses.includes(`actions/upload-artifact@${UPLOAD_ARTIFACT_SHA}`), "upload-artifact must ride the ratified pin")
+    const usesLines = workflowText.split("\n").filter((line) => line.includes("uses: actions/"))
+    for (const line of usesLines) {
+      assert.match(line, /@([0-9a-f]{40}) # v\d/, `every action pin needs its version comment: ${line.trim()}`)
+    }
   })
 
-  it("publishes the score and the surviving mutants to the job summary from the JSON report", () => {
-    assert.match(workflow, /GITHUB_STEP_SUMMARY/)
-    assert.match(workflow, /reports\/mutation\/mutation\.json/)
-    assert.match(workflow, /Survived/)
-    assert.match(workflow, /mutation score: \$\{score\.toFixed\(2\)\}%/)
+  it("checks out both trees without persisting credentials, and the kit tree at the caller-declared kit-ref", () => {
+    const checkouts = steps.filter((step) => (step.uses || "").startsWith("actions/checkout@"))
+    assert.equal(checkouts.length, 2, "the caller tree and the kit tree are two distinct checkouts")
+    for (const checkout of checkouts) {
+      assert.equal(checkout.with["persist-credentials"], false)
+    }
+    const kitCheckout = checkouts.find((step) => step.with.path === "kit")
+    assert.ok(kitCheckout, "the kit checkout must land in the kit/ path the summary step reads from")
+    assert.equal(kitCheckout.with.repository, "matthew-dresden/opencode-release-kit")
+    assert.equal(kitCheckout.with.ref, "${{ inputs.kit-ref }}", "the kit tree must be the exact commit the caller pinned")
+  })
+
+  it("carries no event interpolation inside any run script (parsed steps, not regex guesses)", () => {
+    for (const step of steps) {
+      if (typeof step.run === "string") {
+        assert.ok(!step.run.includes("${{"), `step "${step.name}" interpolates a context expression into its script: pass it through env instead`)
+      }
+    }
+  })
+
+  it("installs with the lifecycle scripts disabled (supply-chain hardening is pinned, not conventional)", () => {
+    assert.ok(steps.some((step) => step.run === "npm ci --ignore-scripts"), "the install step must run npm ci --ignore-scripts verbatim")
+  })
+
+  it("runs the mutation script single-sourced through package.json and delegates the summary to the tested module", () => {
+    assert.ok(steps.some((step) => step.run === "npm run mutation"), "the run step must invoke the package script - a bare npx would silently fetch @latest on a mis-wired caller")
+    assert.equal(pkg.scripts["mutation"], "stryker run", "the package script the workflow invokes must exist and resolve the locally installed stryker")
+    const summary = steps.find((step) => (step.run || "").includes("mutation-summary.mjs"))
+    assert.ok(summary, "the summary step must invoke the kit's tested module")
+    assert.equal(summary.run, "node kit/scripts/mutation/mutation-summary.mjs reports/mutation/mutation.json", "the summary step must be exactly the module invocation over the JSON report path")
+    assert.equal(summary.shell, "bash")
   })
 
   it("uploads the reports directory and fails loud when the report is missing", () => {
-    assert.match(workflow, /^          name: mutation-report$/m)
-    assert.match(workflow, /^          path: reports\/mutation\/$/m)
-    assert.match(workflow, /^          if-no-files-found: error$/m)
+    const upload = steps.find((step) => (step.uses || "").startsWith("actions/upload-artifact@"))
+    assert.ok(upload, "the artifact upload step must exist")
+    assert.equal(upload.with.name, "mutation-report")
+    assert.equal(upload.with.path, "reports/mutation/")
+    assert.equal(upload.with["if-no-files-found"], "error")
+    assert.equal(upload.with.overwrite, true)
+  })
+
+  it("applies the documented node default on every trigger: inputs are empty outside workflow_call", () => {
+    const setupNode = steps.find((step) => (step.uses || "").startsWith("actions/setup-node@"))
+    assert.equal(setupNode.with["node-version"], "${{ inputs.node-version || '22' }}", "a bare inputs reference drifts onto the runner's default node on other triggers")
   })
 })
 
