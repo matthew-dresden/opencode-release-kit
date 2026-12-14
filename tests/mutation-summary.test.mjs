@@ -59,6 +59,13 @@ describe("buildMutationSummary: the score formula (Stryker's own)", () => {
     assert.ok(!markdown.includes("| Survived |"), "zero classes must not render as rows")
   })
 
+  it("renders every nonzero class of the real spike vector, not just the first", () => {
+    const { markdown } = buildMutationSummary(SPIKE_REPORT)
+    assert.match(markdown, /\| Killed \| 1234 \|/)
+    assert.match(markdown, /\| Timeout \| 18 \|/)
+    assert.match(markdown, /\| Survived \| 229 \|/)
+  })
+
   it("refuses a report with no files entry, and a report with zero valid mutants (typed, fail loud)", () => {
     assert.throws(() => buildMutationSummary({}), MutationSummaryRefusal)
     assert.throws(() => buildMutationSummary(null), MutationSummaryRefusal)
@@ -70,14 +77,18 @@ describe("buildMutationSummary: the score formula (Stryker's own)", () => {
 })
 
 describe("buildMutationSummary: the survivor enumeration", () => {
-  it("lists survivors with file, line and mutator, capped at SURVIVOR_CAP with an honest total", () => {
-    const survivorCount = SURVIVOR_CAP + 5
+  it("lists survivors with file, line and mutator, capped at a LITERAL 25 with an honest total", () => {
+    // The bound is pinned against a literal, not the module's own constant:
+    // a SURVIVOR_CAP drift (25 -> 5000 or 0) must fail this suite even
+    // though the capping mechanics still work.
+    assert.equal(SURVIVOR_CAP, 25)
+    const survivorCount = 30
     const mutants = [{ status: "Killed" }, ...Array.from({ length: survivorCount }, (_, i) => ({ status: "Survived", mutatorName: `M${i}`, location: { start: { line: i + 1 } } }))]
     const { markdown, survivors: listed } = buildMutationSummary({ files: { "a.js": { mutants } } })
     assert.equal(listed.length, survivorCount)
-    assert.match(markdown, new RegExp(`Surviving mutants \\(${SURVIVOR_CAP} of ${survivorCount} shown`))
+    assert.match(markdown, /Surviving mutants \(25 of 30 shown/)
     const tableRows = markdown.split("\n").filter((line) => line.startsWith("| a.js |"))
-    assert.equal(tableRows.length, SURVIVOR_CAP, "the table itself must carry only the capped rows")
+    assert.equal(tableRows.length, 25, "the table itself must carry only the capped rows")
   })
 
   it("escapes every cell: a hostile file name cannot break the table or inject markdown", () => {
@@ -131,6 +142,9 @@ describe("the CLI (what the workflow's summary step invokes)", () => {
       const unset = spawnSync(process.execPath, [cliPath], { encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "" } })
       assert.equal(unset.status, 1)
       assert.match(unset.stderr, /GITHUB_STEP_SUMMARY is not set/)
+      const extra = spawnSync(process.execPath, [cliPath, join(dir, "mutation.json"), "extra"], { encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: join(dir, "summary.md") } })
+      assert.equal(extra.status, 1, "a second positional must trip the usage guard")
+      assert.match(extra.stderr, /usage:/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

@@ -4,7 +4,7 @@ Shared, tested release and merge-gate automation for the opencode plugin reposit
 
 ## Status
 
-This repository ships the foundation (governance files, the repo's own CI, the secret-scanning kit, the PR-title and version-immutability checks, a tested policy gate over workflows and governance files) plus the release-kit units: the **verdict gate** composite action (the dual-gate merge discipline as a required check), the **release scripts** (conventional-commit PR title to semver bump/tag/release notes, immutable tags), the **release workflow** (the reusable App-bot flow: release PR from conventional commits, tag + GitHub release with generated notes), and the **CloudFormation template** for the OIDC-to-SSM role (template only; deploying it is a separate, owner-gated step).
+This repository ships the foundation (governance files, the repo's own CI, the secret-scanning kit, the PR-title and version-immutability checks, a tested policy gate over workflows and governance files) plus the release-kit units: the **verdict gate** composite action (the dual-gate merge discipline as a required check), the **release scripts** (conventional-commit PR title to semver bump/tag/release notes, immutable tags), the **release workflow** (the reusable App-bot flow: release PR from conventional commits, tag + GitHub release with generated notes), the **mutation report** (the reusable advisory StrykerJS score per pull request, AzDO #2963), and the **CloudFormation template** for the OIDC-to-SSM role (template only; deploying it is a separate, owner-gated step).
 
 **Planned, not present yet** (later changes add them; nothing below exists in the tree today):
 
@@ -12,7 +12,7 @@ This repository ships the foundation (governance files, the repo's own CI, the s
 - mechanical dependency markers,
 - post-merge validation,
 - provenance,
-- mutation reports.
+- the mutation report's phase 2 (the minimum kill-rate gate - it flips per caller repository once scores stabilize; see [The mutation report](#the-mutation-report)).
 
 ## Layout
 
@@ -124,7 +124,7 @@ Caller wiring requirements (all three are caller-repo files; the workflow reads 
 - a `test:mutation` npm script whose command is the mutation run's test suite, with `commandRunner.command` set to `npm run test:mutation`. The suite is the caller's fast logic tests, not the whole `npm test`: the command runner executes the full command once per mutant, so a per-second process-spawning suite (repo-control scans, hook arms) would price the run out of CI - and the mutate surface and its test command must grow together (a file added to `mutate` without a suite that exercises it just buys false survivors). The kit's own `tests/mutation-report.test.mjs` pins the config/script equality and that pairing; mirror that shape test in the caller.
 - `@stryker-mutator/core` as a devDependency and a committed `package-lock.json` (the workflow installs with `npm ci --ignore-scripts`).
 
-The caller itself is a thin job pinned to this file's full 40-hex SHA, granting its job `contents: read` - exactly what the `mutation-report` job requests (the reusable-workflow nesting rule):
+The caller itself is a thin job pinned to this file's full 40-hex SHA, granting its job `contents: read` - exactly what the `mutation-report` job requests (the reusable-workflow nesting rule) - and restating that SHA as the required `kit-ref` input (the summary module belongs to the kit, so the workflow checks the kit out at that ref; the caller must ship a shape test that refuses any head where the `uses:` pin and the `kit-ref` input disagree - the release workflow's documented contract):
 
 ```yaml
 jobs:
@@ -132,6 +132,8 @@ jobs:
     uses: matthew-dresden/opencode-release-kit/.github/workflows/mutation-report.yml@<full-40-hex-sha> # kit main @ <ref or date of that main commit>
     permissions:
       contents: read
+    with:
+      kit-ref: <full-40-hex-sha> # the same SHA the uses: line above pins
 ```
 
 The caller's own concurrency group must use a DISTINCT prefix from this workflow's `mutation-report-*` group (`mutation-report-caller-*` is the convention): the `workflow_call` context propagates the caller's `github.event`, so a nested run evaluates this file's group with the caller's pull request number, and a matching prefix deadlocks the run at load - GitHub cancels it with "a deadlock was detected ... between a top level workflow and 'mutation-report'" before any job exists.
@@ -150,7 +152,7 @@ Requirements: node >= 20, python 3 (stdlib only), git, and [gitleaks](https://gi
 npm ci               # installs the pinned dev dependencies (yaml, @stryker-mutator/core) and the git hooks
 npm test             # node --test over tests/
 npm run test:hooks   # hook and secret-scan tests (needs gitleaks)
-npm run mutation     # the local StrykerJS mutation report (advisory; ~23 min at concurrency 3)
+npm run mutation     # the local StrykerJS mutation report (advisory; ~23 min at concurrency 3; needs node >= 22.18 - the StrykerJS dependency tree's engines floor)
 npm run lint         # node --check over every .mjs file
 npm run check:license
 npm run check:workflows

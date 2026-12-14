@@ -107,10 +107,11 @@ export function main(argv, env) {
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isMain) {
-  // house CLI convention: one positional (the report path, defaulted), typed
-  // refusals on stderr with exit 1 - fail fast, never a silent fallback.
+  // house CLI convention: at most one positional (the report path,
+  // defaulted), typed refusals on stderr with exit 1 - fail fast, never a
+  // silent fallback.
   try {
-    assert.ok(process.argv.length <= 4, `usage: node ${process.argv[1]} [reportPath]`);
+    assert.ok(process.argv.length <= 3, `usage: node ${process.argv[1]} [reportPath]`);
     main(process.argv, process.env);
   } catch (error) {
     console.error(error.message);
