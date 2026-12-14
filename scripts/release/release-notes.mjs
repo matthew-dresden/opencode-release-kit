@@ -224,14 +224,3 @@ if (isMain) {
   const code = (await runCli(process.argv.slice(2))).code
   if (code !== 0) process.exit(code)
 }
-
-
-async function defaultReadFile(path, encoding) {
-  const { readFileSync } = await import("node:fs")
-  return readFileSync(path, encoding)
-}
-
-if (isMain) {
-  const code = (await runCli(process.argv.slice(2))).code
-  if (code !== 0) process.exit(code)
-}
