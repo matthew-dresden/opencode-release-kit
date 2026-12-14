@@ -134,6 +134,8 @@ jobs:
       contents: read
 ```
 
+The caller's own concurrency group must use a DISTINCT prefix from this workflow's `mutation-report-*` group (`mutation-report-caller-*` is the convention): the `workflow_call` context propagates the caller's `github.event`, so a nested run evaluates this file's group with the caller's pull request number, and a matching prefix deadlocks the run at load - GitHub cancels it with "a deadlock was detected ... between a top level workflow and 'mutation-report'" before any job exists.
+
 Dependabot bumps the action pins inside this workflow (`checkout`, `setup-node`, `upload-artifact`); the kit's own policy tests re-verify the SHA-plus-version-comment shape on every pull request, so a caller inherits the bumped pins only by moving its kit pin.
 
 ## The OIDC-to-SSM template

@@ -36,6 +36,14 @@
 # narrowed pure-tested surface 23 minutes, srs 46.5 minutes (its
 # mutant-rich single source plus hang-style timeout mutants) - hence the
 # 60 minute timeout and the cancel-in-progress concurrency group.
+#
+# CALLER CONCURRENCY CONTRACT: the workflow_call context propagates the
+# caller's github.event, so a nested run evaluates this file's concurrency
+# group with the caller's pull request number. A caller whose own group
+# uses the same "mutation-report-" prefix therefore deadlocks its own run
+# at load (GitHub cancels it: "a deadlock was detected ... between a top
+# level workflow and 'mutation-report'", measured on the zai caller's
+# first run). Callers must use a distinct prefix (mutation-report-caller-*).
 name: Mutation Report
 
 on:
