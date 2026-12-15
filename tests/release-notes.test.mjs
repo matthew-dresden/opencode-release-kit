@@ -129,6 +129,52 @@ describe("fetchMergedPullRequests (the injected-fetch loader)", () => {
     assert.deepEqual(merged.map((entry) => entry.title), ["feat: newer", "docs: after"]);
   });
 
+  it("dereferences an ANNOTATED tag (the ref's object.type is 'tag', naming the tag object not the commit) through /git/tags/ before the commit read (production evidence: anthropic-multi-account v1.0.7/v1.0.8, /commits/ answered 422 'No commit found for SHA' on the tag-object sha)", async () => {
+    const tagSha = "d".repeat(40);
+    const commitSha = "a".repeat(40);
+    const calls = [];
+    const fetchImpl = async (url) => {
+      calls.push(String(url));
+      if (String(url).includes("/git/ref/tags/v1.0.7")) return { ok: true, status: 200, json: async () => ({ object: { sha: tagSha, type: "tag" } }) };
+      if (String(url).includes(`/git/tags/${tagSha}`)) return { ok: true, status: 200, json: async () => ({ object: { sha: commitSha, type: "commit" } }) };
+      if (String(url).includes("/commits/")) return { ok: true, status: 200, json: async () => ({ commit: { committer: { date: "2026-11-25T00:00:00Z" } } }) };
+      if (String(url).includes("/pulls?")) return { ok: true, status: 200, json: async () => [{ number: 2, title: "feat: after the annotated tag", state: "closed", merged_at: "2026-12-01T00:00:00Z" }] };
+      throw new Error(`unexpected call: ${url}`);
+    };
+    const merged = await fetchMergedPullRequests({ repo: "o/r", sinceTag: "v1.0.7", token: "t", fetchImpl });
+    assert.equal(calls.filter((call) => call.includes("/git/ref/tags/v1.0.7")).length, 1, calls.join(" | "));
+    assert.ok(calls.some((call) => call.includes(`/git/tags/${tagSha}`)), "the annotated tag is dereferenced through the git/tags endpoint; calls: " + calls.join(" | "));
+    assert.ok(calls.some((call) => call.includes(`/commits/${commitSha}`)), "the commit read uses the dereferenced commit sha; calls: " + calls.join(" | "));
+    assert.ok(calls.every((call) => !call.includes(`/commits/${tagSha}`)), "the tag-object sha must never reach /commits/ (422 there); calls: " + calls.join(" | "));
+    assert.deepEqual(merged.map((entry) => entry.number), [2], "the PR merged after the annotated tag's commit date is listed");
+  });
+
+  it("refuses typed when the annotated tag object cannot be dereferenced to a commit (a dangling deref is never fed to /commits/)", async () => {
+    const derefFailure = await fetchMergedPullRequests({
+      repo: "o/r", sinceTag: "v1.0.8", token: "t",
+      fetchImpl: async (url) => (String(url).includes("/git/tags/")
+        ? { ok: false, status: 404, json: async () => ({ message: "Not Found" }) }
+        : { ok: true, status: 200, json: async () => ({ object: { sha: "d".repeat(40), type: "tag" } }) }),
+    }).then(
+      () => ({ refused: false }),
+      (error) => ({ refused: true, error }),
+    );
+    assert.equal(derefFailure.refused, true, "the failed deref must refuse, not proceed");
+    assert.match(derefFailure.error.message, /^release-notes tag-ref: the annotated tag dereference failed/);
+    assert.match(derefFailure.error.message, /input=v1\.0\.8/);
+    const nestedTag = await fetchMergedPullRequests({
+      repo: "o/r", sinceTag: "v1.0.8", token: "t",
+      fetchImpl: async (url) => (String(url).includes("/git/tags/")
+        ? { ok: true, status: 200, json: async () => ({ object: { sha: "e".repeat(40), type: "tag" } }) }
+        : { ok: true, status: 200, json: async () => ({ object: { sha: "d".repeat(40), type: "tag" } }) }),
+    }).then(
+      () => ({ refused: false }),
+      (error) => ({ refused: true, error }),
+    );
+    assert.equal(nestedTag.refused, true, "a deref that still names a tag object must refuse, not 422 at /commits/");
+    assert.match(nestedTag.error.message, /^release-notes tag-ref: the annotated tag does not dereference to a commit sha/);
+  });
+
   it("sends the token as a bearer header with the pinned api version", async () => {
     const seen = [];
     await fetchMergedPullRequests({
