@@ -109,11 +109,15 @@ export function prependChangelog(existing, block) {
 
 // fetchMergedPullRequests - the merged pull requests of `repo` whose
 // merged_at is strictly after the commit date of `sinceTag`, in API order,
-// through the injected fetch. The tag must exist and name a commit sha (a
-// missing or odd tag is a typed refusal: notes since a tag that never
-// existed are a caller bug). `sinceTag` null (the repository's first
-// release) answers every merged pull request: there is no earlier coordinate
-// to measure from.
+// through the injected fetch. The tag must exist and resolve to a commit
+// sha (a missing or odd tag is a typed refusal: notes since a tag that
+// never existed are a caller bug). A lightweight tag names the commit
+// directly; an ANNOTATED tag names the tag object (the ref's object.type
+// is "tag"), which /commits/ refuses with 422 "No commit found for SHA"
+// - the annotated tag is dereferenced once through /git/tags/ to its
+// commit sha before the commit read. `sinceTag` null (the repository's
+// first release) answers every merged pull request: there is no earlier
+// coordinate to measure from.
 export async function fetchMergedPullRequests({ repo, sinceTag, token, fetchImpl = globalThis.fetch }) {
   if (typeof fetchImpl !== "function") {
     throw new NotesError("api", "no fetch implementation is available", repo, "run on node >= 20 (global fetch) or inject fetchImpl for tests")
@@ -122,15 +126,32 @@ export async function fetchMergedPullRequests({ repo, sinceTag, token, fetchImpl
   const get = (path, what) => callApi({ repo, path, what, token, fetchImpl, makeError })
   let sinceDate = null
   if (sinceTag !== null && sinceTag !== undefined) {
+    const tagRefRemediation = "pass a release tag of this repository (an annotated tag is dereferenced through the git/tags endpoint)"
     let ref
     try {
       ref = await get(`/git/ref/tags/${sinceTag}`, "tag-ref")
     } catch (error) {
-      throw new NotesError("tag-ref", `the tag ref lookup failed (${error.message.replace(/^release-notes api: /, "")})`, sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
+      throw new NotesError("tag-ref", `the tag ref lookup failed (${error.message.replace(/^release-notes api: /, "")})`, sinceTag, tagRefRemediation)
     }
-    const sha = ref?.object?.sha
+    let sha = ref?.object?.sha
     if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) {
-      throw new NotesError("tag-ref", "the tag ref does not name a commit sha", sinceTag, "pass a release tag of this repository (an annotated tag dereferences through the same endpoint)")
+      throw new NotesError("tag-ref", "the tag ref does not name a sha", sinceTag, tagRefRemediation)
+    }
+    if (ref?.object?.type === "tag") {
+      // An ANNOTATED tag: the ref names the tag object, not the commit,
+      // and /commits/ refuses a tag-object sha with 422 ("No commit found
+      // for SHA"). Dereference the tag object once through /git/tags/ to
+      // its commit sha before the commit read.
+      let tagObject
+      try {
+        tagObject = await get(`/git/tags/${sha}`, "tag-object")
+      } catch (error) {
+        throw new NotesError("tag-ref", `the annotated tag dereference failed (${error.message.replace(/^release-notes api: /, "")})`, sinceTag, tagRefRemediation)
+      }
+      sha = tagObject?.object?.sha
+      if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha) || tagObject?.object?.type === "tag") {
+        throw new NotesError("tag-ref", "the annotated tag does not dereference to a commit sha", sinceTag, tagRefRemediation)
+      }
     }
     const commit = await get(`/commits/${sha}`, "commit")
     sinceDate = commit?.commit?.committer?.date
