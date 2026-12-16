@@ -192,12 +192,20 @@ describe("the release workflow (the reusable App-bot release flow)", () => {
     // secrets cross the boundary): the non-sensitive trio rides the inputs
     // channel, and the PRIVATE KEY rides the secrets channel - masked, never
     // an input (an input's value lands in the run payload, unmasked).
+    //
+    // Deny-by-default is structural, not conventional: the trio declares NO
+    // `default:` either. A workflow_call default is applied for every caller
+    // that passes nothing, so a future `default: "1"` on the flag would
+    // silently flip signing on kit-wide - the exact failure shape the OFF
+    // contract exists to prevent. The absence of the key is asserted, so the
+    // only way past this guard is a reviewed edit to the test itself.
     const call = workflow.on.workflow_call;
     for (const input of ["RELEASE_COMMIT_SIGNING", "RELEASE_SIGNING_NAME", "RELEASE_SIGNING_EMAIL"]) {
       const declared = call.inputs?.[input];
       assert.ok(declared, `input ${input} is not declared on workflow_call`);
       assert.equal(declared.type, "string", `input ${input} must be a string (the flag's vocabulary is the parser's: 1/true/0/false, else typed refusal)`);
       assert.equal(declared.required, false, `input ${input} must be optional (signing is opt-in; the default stays unsigned)`);
+      assert.equal(Object.hasOwn(declared, "default"), false, `input ${input} must declare no default (deny-by-default: a workflow_call default is applied for every caller that passes nothing, so a default would silently flip signing on)`);
     }
     assert.equal(call.secrets?.RELEASE_SSH_SIGNING_KEY?.required, false, "the signing key secret must be optional (opt-in)");
     const prStep = workflow.jobs["release-pr"].steps.find((step) => typeof step.run === "string" && step.run.includes("release-pr.mjs"));
