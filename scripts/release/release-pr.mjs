@@ -22,9 +22,10 @@
 import { pathToFileURL } from "node:url"
 
 import { bumpVersion, checkTagPrefix, parseConventionalCommit, parseVersion } from "./conventional-commit.mjs"
+import { CommitSigningError, signingFromEnv } from "./commit-signing.mjs"
 import { callApi, contentsFile, walkPages, MAX_PAGES, PER_PAGE } from "./github-api.mjs"
 import { buildReleaseNotes, fetchMergedPullRequests, prependChangelog } from "./release-notes.mjs"
-import { publishReleaseBranch } from "./release-branch.mjs"
+import { publishReleaseBranch, ReleaseBranchError } from "./release-branch.mjs"
 import { parseReleaseCommit, ReleaseCommitError } from "./release-commit.mjs"
 import { latestReleaseTagFromNames } from "./previous-release-tag.mjs"
 
@@ -168,7 +169,12 @@ export function releasePrBody({ plan, sinceTag, entries }) {
 //   { action: "skip-no-commits" }
 //   { action: "pr-exists", branch, tag, nextVersion, prNumber, prUrl }
 //   { action: "pr-created", branch, tag, nextVersion, prNumber, prUrl }
-export async function runReleasePr({ repo, title, tagPrefix, branchPrefix, baseBranch, date, token, fetchImpl = globalThis.fetch }) {
+// `signing` is the OPT-IN signed-commit configuration (scripts/release/
+// commit-signing.mjs, resolved from the environment by signingFromEnv):
+// when given, the release commit is SSH-signed and GitHub can show the
+// Verified badge; when absent (the default), the pipeline is the unsigned
+// one, byte-identical.
+export async function runReleasePr({ repo, title, tagPrefix, branchPrefix, baseBranch, date, token, fetchImpl = globalThis.fetch, signing }) {
   // The prefix checks run BEFORE the release-commit parse so a misconfigured
   // caller refuses on its configuration, not on the commit's shape.
   try {
@@ -248,7 +254,7 @@ export async function runReleasePr({ repo, title, tagPrefix, branchPrefix, baseB
   const files = buildReleasePrContents({ currentPackageJson: packageJson, currentChangelog: changelog, version: plan.nextVersion, date, entries })
   // 6. publish the release branch (created once, fast-forwarded, never moved)
   const branch = `${branchPrefix}${plan.tag}`
-  const published = await publishReleaseBranch({ repo, branch, baseSha, message: `chore(release): ${plan.tag}`, files: Object.entries(files).map(([path, content]) => ({ path, content })), token, fetchImpl })
+  const published = await publishReleaseBranch({ repo, branch, baseSha, message: `chore(release): ${plan.tag}`, files: Object.entries(files).map(([path, content]) => ({ path, content })), token, fetchImpl, signing })
   // 7. open the PR when none is open for this branch
   const owner = repo.split("/")[0]
   const open = await get(`/pulls?state=open&base=${baseBranch}&head=${owner}:${branch}`, "open-pull-requests read")
@@ -305,6 +311,11 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, token: tokenO
     if (!token) {
       throw new ReleasePrError("token", "the RELEASE_KIT_TOKEN environment is empty (the release PR writes branches, commits and pull requests)", "(the RELEASE_KIT_TOKEN environment)", "export RELEASE_KIT_TOKEN (a token with contents read/write and pull-requests write on the repository)")
     }
+    // The signed-commit opt-in (the default is the unsigned pipeline):
+    // parsed from the environment with the --date instant, refused typed
+    // when the flag is on but the key or the identity is missing - before
+    // any API call can fire.
+    const signing = signingFromEnv(process.env, date)
     const result = await runReleasePr({
       repo,
       title,
@@ -314,6 +325,7 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, token: tokenO
       date,
       token,
       fetchImpl,
+      signing,
     })
     const line = result.action.startsWith("skip") ? `release-pr: skip (${result.action})` : `release-pr: ${result.action} ${result.tag} on ${result.branch} (PR #${result.prNumber})`
     process.stdout.write(`${line}\n`)
@@ -323,7 +335,7 @@ export async function runCli(argv, { fetchImpl = globalThis.fetch, token: tokenO
     }
     return { code: 0, stdout: `${line}\n`, stderr: "", result }
   } catch (error) {
-    const line = error instanceof ReleasePrError || error instanceof ReleaseCommitError ? error.message : `release-pr input: ${error.message}; input=(see the README usage section); remediation=pass --repo, --title, --tag-prefix and --date`
+    const line = error instanceof ReleasePrError || error instanceof ReleaseCommitError || error instanceof CommitSigningError || error instanceof ReleaseBranchError ? error.message : `release-pr input: ${error.message}; input=(see the README usage section); remediation=pass --repo, --title, --tag-prefix and --date`
     process.stderr.write(`${line}\n`)
     return { code: 1, stdout: "", stderr: `${line}\n` }
   }

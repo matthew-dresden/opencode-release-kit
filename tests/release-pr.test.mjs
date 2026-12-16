@@ -8,9 +8,15 @@
 // network or git. The pure pieces (planRelease, buildReleasePrContents) are
 // asserted separately from the API walk.
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { after, describe, it } from "node:test";
+import { join } from "node:path";
 
+import { cleanupScratch, makeTempDir } from "./helpers/fixtures.mjs";
 import { planRelease, buildReleasePrContents, runReleasePr, ReleasePrError } from "../scripts/release/release-pr.mjs";
+
+after(cleanupScratch);
 
 const sha = (ch) => ch.repeat(40);
 
@@ -382,5 +388,41 @@ describe("the release-pr CLI (runCli)", () => {
     assert.match(result.stdout, /release-pr: pr-created v1\.3\.0 on release\/v1\.3\.0 \(PR #22\)/);
     assert.equal(result.result.tag, "v1.3.0");
     assert.equal(record.filter((entry) => entry.method === "POST" && entry.path === "/pulls").length, 1);
+  });
+
+  it("surfaces the signed-commit verification gate as the exact typed line through the CLI (exit 1, no branch ref)", async () => {
+    const { runCli } = await import("../scripts/release/release-pr.mjs");
+    // The opt-in flag rides the environment; the key is minted at runtime.
+    const keyDir = makeTempDir("release-pr-signing-cli");
+    execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-q", "-C", "test", "-f", join(keyDir, "signing-key")]);
+    const privateKey = readFileSync(join(keyDir, "signing-key"), "utf8");
+    const ambient = { ...process.env };
+    const restoreEnv = () => {
+      for (const name of ["RELEASE_COMMIT_SIGNING", "RELEASE_SSH_SIGNING_KEY", "RELEASE_SIGNING_NAME", "RELEASE_SIGNING_EMAIL"]) {
+        if (ambient[name] === undefined) delete process.env[name];
+        else process.env[name] = ambient[name];
+      }
+    };
+    try {
+      process.env.RELEASE_COMMIT_SIGNING = "1";
+      process.env.RELEASE_SSH_SIGNING_KEY = privateKey;
+      process.env.RELEASE_SIGNING_NAME = "release-kit bot";
+      process.env.RELEASE_SIGNING_EMAIL = "release-bot@release-kit.invalid";
+      const { routes } = happyRoutes();
+      // The commit POST answers an unverified verdict: the gate must refuse
+      // before the branch ref route can fire.
+      const gated = [["POST /git/commits$", ok({ sha: sha("c"), verification: { verified: false, reason: "unsigned" } })], ...routes];
+      const { fetchImpl, record } = fakeApi(gated);
+      const result = await runCli(
+        ["--repo", "o/r", "--title", "fix: a rider (#8)", "--tag-prefix", "v", "--branch-prefix", "release/", "--base-branch", "main", "--date", "2026-12-13"],
+        { token: "t", fetchImpl },
+      );
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /^release-branch signature: GitHub does not verify the signed release commit \(reason="unsigned"\)/);
+      assert.equal(record.filter((entry) => entry.method === "POST" && (entry.path === "/git/refs" || entry.path === "/git/refs/heads/release/v1.3.0")).length, 0, "no branch ref may point at the unverified commit");
+    } finally {
+      restoreEnv();
+    }
   });
 });
