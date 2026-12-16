@@ -23,10 +23,11 @@
 //
 // Typed errors follow the house format
 // "release-branch <component>: <problem>; input=<input>; remediation=<remediation>".
-// Components: branch, files, api, nothing-to-release, race.
+// Components: branch, files, api, nothing-to-release, race, signature.
 
 import { pathToFileURL } from "node:url"
 
+import { prepareSignedCommit, validateSigningConfig } from "./commit-signing.mjs"
 import { callApi, contentsFile } from "./github-api.mjs"
 
 const BRANCH_PATTERN = /^(?!-)[^\s~^:?*[\\\x00-\x1f]{1,200}$/
@@ -61,10 +62,20 @@ const checkFiles = (files) => {
 // publishReleaseBranch - the executor. `files` are the release's full file
 // contents; the branch carries them on top of the base's other files.
 // Returns { action: "created" | "updated" | "noop", branch, commitSha }
-// where noop answers the existing tip's sha.
-export async function publishReleaseBranch({ repo, branch, baseSha, message, files, token, fetchImpl = globalThis.fetch }) {
+// where noop answers the existing tip's sha. `signing` is the OPT-IN
+// signed-commit configuration (scripts/release/commit-signing.mjs): when
+// given, the release commit is signed - the identity and date fix the
+// commit object's bytes, the SSH signature rides the POST's signature
+// field, the config is validated at entry so a misconfigured signing mode
+// writes nothing, and GitHub's verification verdict on the created commit
+// is gated BEFORE the branch ref moves (an unverified signature is the
+// typed `signature` refusal, never a silent Unverified release); when
+// absent (the default), the commit POST body is byte-identical to the
+// unsigned pipeline's and the verdict is never read.
+export async function publishReleaseBranch({ repo, branch, baseSha, message, files, token, fetchImpl = globalThis.fetch, signing }) {
   checkBranch(branch)
   checkFiles(files)
+  const signingConfig = signing === undefined || signing === null ? null : validateSigningConfig(signing)
   if (typeof baseSha !== "string" || SHA_PATTERN.test(baseSha) === false) {
     throw new ReleaseBranchError("api", "the base sha is not a full 40-hex commit sha", String(baseSha), "resolve the base branch's head through the refs API before publishing")
   }
@@ -121,10 +132,32 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
   }
   const newTree = await call("/git/trees", "tree create", { method: "POST", body: { base_tree: baseForTree, tree: blobShas } })
   const parents = existingTipSha === null ? [baseSha] : existingTipSha === baseSha ? [existingTipSha] : [existingTipSha, baseSha]
-  const commit = await call("/git/commits", "commit create", { method: "POST", body: { message, tree: newTree.sha, parents } })
+  // With signing on, the commit body carries the identity and the SSH
+  // signature over the object text GitHub reconstructs from exactly these
+  // fields (scripts/release/commit-signing.mjs); with signing off, the
+  // body stays the unsigned pipeline's exact shape.
+  const commitBody = signingConfig === null ? { message, tree: newTree.sha, parents } : (await prepareSignedCommit({ signing: signingConfig, tree: newTree.sha, parents, message })).commitBody
+  const commit = await call("/git/commits", "commit create", { method: "POST", body: commitBody })
   const newSha = commit.sha
   if (typeof newSha !== "string" || SHA_PATTERN.test(newSha) === false) {
     throw new ReleaseBranchError("api", "the created commit carries no usable sha", String(newSha), "check the repository and the token scopes, then re-run")
+  }
+  // With signing on, a 2xx is not success: GitHub answers the commit's
+  // verification verdict in the same response, and an unregistered key or a
+  // mismatched RELEASE_SIGNING_EMAIL would otherwise release silently as an
+  // Unverified commit. The refusal fires BEFORE the branch ref is written,
+  // so nothing ever points at an unverified commit; with signing off the
+  // field is never read (the unsigned pipeline is untouched).
+  if (signingConfig !== null) {
+    const verification = commit.verification
+    if (verification?.verified !== true) {
+      throw new ReleaseBranchError(
+        "signature",
+        `GitHub does not verify the signed release commit (reason=${JSON.stringify(verification?.reason ?? "no verification verdict in the response")})`,
+        branch,
+        "the SSH signing key must be registered as a verified Signing Key on the commit identity's account (a user account whose verified email is RELEASE_SIGNING_EMAIL; a GitHub App cannot hold signing keys), then re-run the release job",
+      )
+    }
   }
   if (existingTipSha === null) {
     await call("/git/refs", "branch-ref create", { method: "POST", body: { ref: `refs/heads/${branch}`, sha: newSha } })
