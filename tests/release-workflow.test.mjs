@@ -59,12 +59,18 @@ describe("the release workflow (the reusable App-bot release flow)", () => {
     assert.ok(call.outputs?.["release-url"], "the release-url output");
   });
 
-  it("holds no secrets of its own: only the caller-passed App credentials", () => {
+  it("holds no secrets of its own: only the caller-passed credentials (the App pair, plus the optional signing key)", () => {
+    // The deny-by-default guard, unchanged in kind: every secrets. reference in
+    // the file must name a secret declared on workflow_call, and the declared
+    // set must be exactly the caller-passed credentials - the App pair and the
+    // optional RELEASE_SSH_SIGNING_KEY of the opt-in signed-release-commit
+    // capability (a caller-populated value, so the same "nothing of its own"
+    // rule holds; the workflow never stores, mints or defaults a secret).
     const declared = Object.keys(workflow.on.workflow_call.secrets ?? {});
-    assert.deepEqual(declared.sort(), ["app-id", "app-private-key"]);
+    assert.deepEqual(declared.sort(), ["RELEASE_SSH_SIGNING_KEY", "app-id", "app-private-key"]);
     const textSecrets = [...text.matchAll(/secrets\.[A-Za-z_-]+/g)].map((match) => match[0]);
     for (const found of textSecrets) {
-      assert.match(found, /^secrets\.(app-id|app-private-key)$/, `undeclared secret used: ${found}`);
+      assert.match(found, /^secrets\.(app-id|app-private-key|RELEASE_SSH_SIGNING_KEY)$/, `undeclared secret used: ${found}`);
     }
   });
 
@@ -174,6 +180,42 @@ describe("the release workflow (the reusable App-bot release flow)", () => {
     assert.ok(prStep, "no release-pr step");
     assert.match(prStep.run, /--repo "\$RELEASE_REPO"/);
     assert.match(prStep.run, /--date "\$\(date -u \+%F\)"/, "the release date is supplied at the I/O edge (the modules never read a clock)");
+  });
+
+  it("forwards the opt-in signing environments through the release-PR step (the caller-facing flip surface)", () => {
+    // The release-PR CLI already reads the signing configuration from its
+    // environment (scripts/release/commit-signing.mjs, signingFromEnv); this is
+    // the workflow-side forwarding that makes it reachable by a caller: the
+    // four names declared on workflow_call and consumed by the
+    // "Open (or refresh) the release pull request" step's env block.
+    // Mechanics per GitHub's reusable-workflow contract (only inputs and
+    // secrets cross the boundary): the non-sensitive trio rides the inputs
+    // channel, and the PRIVATE KEY rides the secrets channel - masked, never
+    // an input (an input's value lands in the run payload, unmasked).
+    const call = workflow.on.workflow_call;
+    for (const input of ["RELEASE_COMMIT_SIGNING", "RELEASE_SIGNING_NAME", "RELEASE_SIGNING_EMAIL"]) {
+      const declared = call.inputs?.[input];
+      assert.ok(declared, `input ${input} is not declared on workflow_call`);
+      assert.equal(declared.type, "string", `input ${input} must be a string (the flag's vocabulary is the parser's: 1/true/0/false, else typed refusal)`);
+      assert.equal(declared.required, false, `input ${input} must be optional (signing is opt-in; the default stays unsigned)`);
+    }
+    assert.equal(call.secrets?.RELEASE_SSH_SIGNING_KEY?.required, false, "the signing key secret must be optional (opt-in)");
+    const prStep = workflow.jobs["release-pr"].steps.find((step) => typeof step.run === "string" && step.run.includes("release-pr.mjs"));
+    assert.ok(prStep, "no release-pr step");
+    assert.equal(prStep.env?.RELEASE_COMMIT_SIGNING, "${{ inputs.RELEASE_COMMIT_SIGNING }}");
+    assert.equal(prStep.env?.RELEASE_SSH_SIGNING_KEY, "${{ secrets.RELEASE_SSH_SIGNING_KEY }}", "the key must arrive through the secrets context (never an input: inputs are unmasked payload fields)");
+    assert.equal(prStep.env?.RELEASE_SIGNING_NAME, "${{ inputs.RELEASE_SIGNING_NAME }}");
+    assert.equal(prStep.env?.RELEASE_SIGNING_EMAIL, "${{ inputs.RELEASE_SIGNING_EMAIL }}");
+    // The tag arm never receives them: the tag executor stays unsigned by
+    // design (tag signing is deliberately out of scope).
+    const tagArm = JSON.stringify(workflow.jobs["tag-release"]);
+    for (const name of ["RELEASE_COMMIT_SIGNING", "RELEASE_SSH_SIGNING_KEY", "RELEASE_SIGNING_NAME", "RELEASE_SIGNING_EMAIL"]) {
+      assert.equal(tagArm.includes(name), false, `the tag arm must not carry ${name}`);
+    }
+    // OFF path: a caller passing nothing renders every entry an empty string,
+    // and the parser's OFF contract (proven in tests/release-commit-signing
+    // .test.mjs: unset, empty, 0/false all answer null) keeps the pipeline
+    // byte-identical to the unsigned default.
   });
 
   it("is a consumable workflow, not a branch-protection required check", () => {

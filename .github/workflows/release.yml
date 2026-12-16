@@ -16,7 +16,10 @@
 #     commits since the last release tag rank to the highest bump
 #     (scripts/release/conventional-commit.mjs), the release branch is
 #     published and the release PR opens with the bumped package.json and the
-#     generated changelog block (scripts/release/release-pr.mjs).
+#     generated changelog block (scripts/release/release-pr.mjs). Its release
+#     commits are SSH-signed only when the caller opts in through the
+#     forwarded signing environments (below); the default stays the
+#     byte-identical unsigned pipeline.
 #   - tag-release (only the release commit's own push, the release PR's
 #     squash merge): the immutable tag is created at the pushed commit
 #     (scripts/release/tag-release.mjs --execute), the notes are generated
@@ -31,8 +34,12 @@
 # uses: pin and the kit-ref input together (see the README).
 #
 # Secrets: the workflow holds none of its own. The caller passes its
-# EXISTING GitHub App credentials (app-id, app-private-key) as named secrets;
-# the App token is minted at runtime with the least scopes the arm needs.
+# EXISTING GitHub App credentials (app-id, app-private-key) as named secrets,
+# plus the OPTIONAL RELEASE_SSH_SIGNING_KEY of the opt-in signed-release-
+# commit capability - a caller-populated secret (SSM-brokered at runtime by
+# the estate's secrets channel), which reaches only the release-PR step's
+# environment and is ignored unless RELEASE_COMMIT_SIGNING is on; the App
+# token is minted at runtime with the least scopes the arm needs.
 # The OIDC-to-SSM alternative (infra/oidc-github-app-ssm.yaml) replaces the
 # stored App credentials with an AWS role assumption; it is a template only -
 # deploying it is an owner-gated step, never this workflow's business.
@@ -66,6 +73,18 @@ on:
         description: "the node version the release scripts run on (the kit supports node >= 20)"
         type: string
         default: "22"
+      RELEASE_COMMIT_SIGNING:
+        description: "the opt-in signed-release-commit flag the release-PR CLI reads (scripts/release/commit-signing.mjs): 1/true enables SSH-signed release commits; unset, empty, 0/false keeps the byte-identical unsigned default; any other value is a typed refusal"
+        type: string
+        required: false
+      RELEASE_SIGNING_NAME:
+        description: "the signed release commit's identity name (only read with RELEASE_COMMIT_SIGNING on; must match the account holding the verified SSH signing key)"
+        type: string
+        required: false
+      RELEASE_SIGNING_EMAIL:
+        description: "the signed release commit's identity email - the verified email the SSH signing key is registered under (only read with RELEASE_COMMIT_SIGNING on)"
+        type: string
+        required: false
     secrets:
       app-id:
         description: "the GitHub App id of the caller's existing app-token channel (the release bot)"
@@ -73,6 +92,9 @@ on:
       app-private-key:
         description: "the GitHub App private key of the caller's existing app-token channel"
         required: true
+      RELEASE_SSH_SIGNING_KEY:
+        description: "the caller-populated OpenSSH private signing key for the opt-in signed release commits (SSM-brokered at runtime; forwarded into the release-PR step's environment only, never a workflow literal); ignored unless RELEASE_COMMIT_SIGNING is on"
+        required: false
     outputs:
       tag:
         description: "the release tag the tag-release arm created (empty when this run opened a release PR)"
@@ -141,6 +163,15 @@ jobs:
           TAG_PREFIX: ${{ inputs.tag-prefix }}
           BRANCH_PREFIX: ${{ inputs.branch-prefix }}
           BASE_BRANCH: ${{ inputs.base-branch }}
+          # The opt-in signing environments, forwarded from the workflow_call
+          # declarations above (the trio through inputs, the private key
+          # through the caller-populated secret); a caller passing nothing
+          # renders every entry an empty string, which the signing parser
+          # reads as OFF - the byte-identical unsigned pipeline.
+          RELEASE_COMMIT_SIGNING: ${{ inputs.RELEASE_COMMIT_SIGNING }}
+          RELEASE_SSH_SIGNING_KEY: ${{ secrets.RELEASE_SSH_SIGNING_KEY }}
+          RELEASE_SIGNING_NAME: ${{ inputs.RELEASE_SIGNING_NAME }}
+          RELEASE_SIGNING_EMAIL: ${{ inputs.RELEASE_SIGNING_EMAIL }}
         run: |
           set -euo pipefail
           node scripts/release/release-pr.mjs \
