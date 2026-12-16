@@ -47,7 +47,7 @@ describe("positive: the real workflows satisfy every rule", () => {
   const files = listWorkflowFiles(REPO_ROOT);
 
   it("discovers the workflow files", () => {
-    assert.deepEqual(files, ["actionlint.yml", "ci.yml", "codeql.yml", "mutation-report.yml", "release.yml", "security.yml", "verdict-gate-demo.yml"]);
+    assert.deepEqual(files, ["actionlint.yml", "ci.yml", "codeql.yml", "mutation-report.yml", "release.yml", "secret-probe.yml", "security.yml", "verdict-gate-demo.yml"]);
   });
 
   for (const file of files) {
@@ -1759,4 +1759,80 @@ describe("composite actions", () => {
   it("fails loudly on invalid YAML", () => {
     assert.throws(() => checkAction("actions/x/action.yml", "runs: [unclosed"), /actions\/x\/action\.yml: invalid YAML/);
   });
+});
+
+// The `gh secret set --body -` trap (the 2026-12-16 production incident: the
+// stdin form stored the literal one-character dash as GH_APP_ID when its stdin
+// pipe failed): the kit refuses the form wherever a kit-scanned workflow or
+// composite action runs commands, in run scripts and `with.script` inputs
+// alike. The working form is the direct argument, `--body "value"`.
+describe("secret-set-stdin-body", () => {
+  const bad = [
+    ["a bare dash body", "gh secret set GH_APP_ID --body -"],
+    ["a quoted dash body", 'gh secret set GH_APP_ID --body "-"'],
+    ["an equals-attached dash body", "gh secret set GH_APP_ID --body=-"],
+    ["a short-flag dash body", "gh secret set GH_APP_ID -b -"],
+    ["a short-flag attached dash body", "gh secret set GH_APP_ID -b-"],
+    ["a short-flag equals dash body", "gh secret set GH_APP_ID -b=-"],
+    ["a dash body after other flags", "gh secret set GH_APP_ID --visibility all --body -"],
+    ["an environment prefix", "VALUE=x gh secret set GH_APP_ID --body -"],
+    ["a command after a semicolon", "cd /tmp; gh secret set GH_APP_ID --body -"],
+    ["a command after &&", "cd /tmp && gh secret set GH_APP_ID --body -"],
+    ["a pipeline tail", "echo x | gh secret set GH_APP_ID --body -"],
+    ["a subshell", "(gh secret set GH_APP_ID --body -)"],
+    ["an absolute gh path", "/usr/bin/gh secret set GH_APP_ID --body -"],
+    ["a backtick substitution", "x=`gh secret set GH_APP_ID --body -`"],
+    ["a command substitution", "x=$(gh secret set GH_APP_ID --body -)"],
+    ["a continuation line", "gh secret set GH_APP_ID \\\n  --body -"],
+    ["a dash body on a later line of the script", "echo start\ngh secret set GH_APP_ID --body -"],
+    ["an equals form inside a github-script input", "gh api repos/o/r -f x=1\ngh secret set GH_APP_ID --body=-"],
+  ];
+  for (const [name, script] of bad) {
+    it(`flags ${name}`, () => {
+      const violations = checkWorkflow("fixture.yml", workflow({ steps: runScript(script, { name: "store-secret" }) }));
+      assert.deepEqual(violations.map((v) => v.rule), ["secret-set-stdin-body"]);
+      assertViolation(violations, "secret-set-stdin-body", '"store-secret"');
+    });
+  }
+
+  it("flags the form inside a with.script input (the github-script surface)", () => {
+    const violations = checkWorkflow("fixture.yml", workflow({ steps: withScript(`actions/github-script@${SHA}`, "gh secret set GH_APP_ID --body -") }));
+    assert.deepEqual(violations.map((v) => v.rule), ["secret-set-stdin-body"]);
+    assertViolation(violations, "secret-set-stdin-body", "script input");
+  });
+
+  it("reports one violation per offending line", () => {
+    const script = "gh secret set A --body -\ngh secret set B --body -";
+    const violations = checkWorkflow("fixture.yml", workflow({ steps: runScript(script, { name: "store-secrets" }) }));
+    assert.equal(violations.length, 2);
+    assert.deepEqual(violations.map((v) => v.rule), ["secret-set-stdin-body", "secret-set-stdin-body"]);
+    assert.ok(violations[0].message.includes("gh secret set A"));
+    assert.ok(violations[1].message.includes("gh secret set B"));
+  });
+
+  it("names the working form in the remediation", () => {
+    const [violation] = checkWorkflow("fixture.yml", workflow({ steps: runScript("gh secret set GH_APP_ID --body -", { name: "store-secret" }) }));
+    assert.ok(violation.message.includes('--body "value"'), `message must name the direct-argument form: ${violation.message}`);
+    assert.ok(violation.message.includes("secret-set-stdin-body") === false, "the rule name stays in the rule field, not the message");
+  });
+
+  const good = [
+    ["the direct-argument working form", 'gh secret set GH_APP_ID --body "16543210"'],
+    ["an env-var value", 'gh secret set GH_APP_ID --body "$SECRET_VALUE"'],
+    ["an unquoted value", "gh secret set GH_APP_ID --body plain-value"],
+    ["the short flag with a value", 'gh secret set GH_APP_ID -b "16543210"'],
+    ["the short flag equals form", "gh secret set GH_APP_ID -b=16543210"],
+    ["a file redirect (intentional stdin)", "gh secret set GH_APP_ID < secret-file"],
+    ["no body flag (the prompt path)", "gh secret set GH_APP_ID"],
+    ["another gh secret subcommand", "gh secret list --repo o/r"],
+    ["a dash body on another subcommand", "gh release create v1 --notes -"],
+    ["gh secret set as quoted text, not a command", "echo gh secret set is guarded"],
+    ["an unrelated dash", "echo --body -"],
+    ["a different tool with the same flag", "other-tool secret set GH_APP_ID --body -"],
+  ];
+  for (const [name, script] of good) {
+    it(`does not flag ${name}`, () => {
+      assert.deepEqual(checkWorkflow("fixture.yml", workflow({ steps: runScript(script, { name: "store-secret" }) })), []);
+    });
+  }
 });

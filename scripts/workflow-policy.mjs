@@ -268,6 +268,12 @@ const MATRIX_EXCLUDE_KEY = "exclude";
 const CURL_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*(?:\S*\/)?curl(?:\s|$)/;
 const GH_PR_CHECKOUT = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*gh\s+pr\s+(?:checkout|co)(?:\s|$)/;
 const GIT_PR_COMMAND = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*git\s+(?:fetch|checkout|switch|pull|merge)\s/;
+// The stdin-body form of `gh secret set`: a body flag whose value is exactly
+// one dash (bare, quoted, equals-attached, or the attached short form). When
+// the stdin pipe fails, the form silently stores a literal "-" as the
+// secret - the 2026-12-16 production incident that stored `-` as GH_APP_ID.
+const GH_SECRET_SET = /(?:^|[;&|(`]|\$\()\s*(?:\w+=\S*\s+)*(?:\S*\/)?gh\s+secret\s+set(?:\s|$)/;
+const SECRET_SET_STDIN_BODY = /(?:^|\s)(?:--body|-b)(?:=|\s+)?"?-"?(?=$|[\s;|&)`])/;
 const CURL_PROTO = /--proto\s+['"]?=https['"]?(?=\s|$)/;
 const CURL_TLS = /--tlsv1\.[23](?=\s|$)/;
 const CODEOWNER = /^(?:@[\w.-]+(?:\/[\w.-]+)?|[^@\s]+@[^@\s]+\.[^@\s]+)$/;
@@ -476,6 +482,26 @@ function checkCurl(file, entries) {
     for (const line of logicalLines(node.run)) {
       if (CURL_COMMAND.test(line) && !(CURL_PROTO.test(line) && CURL_TLS.test(line))) {
         violations.push(violation(file, "curl-insecure", `${label} runs curl without --proto '=https' and --tlsv1.2: ${line.trim()}`));
+      }
+    }
+  }
+  return violations;
+}
+
+// The `gh secret set --body -` trap: the stdin-body form stores a literal "-"
+// when the stdin pipe fails (the 2026-12-16 production incident: GH_APP_ID
+// held the one-character dash), so the kit refuses the form wherever a
+// kit-scanned workflow or composite action runs commands - in run scripts and
+// `with.script` inputs alike. The working form is the direct argument,
+// `--body "value"`.
+function checkSecretSetBody(file, entries) {
+  const violations = [];
+  for (const { label, node } of entries) {
+    for (const [kind, script] of scriptsOf(node)) {
+      for (const line of logicalLines(script)) {
+        if (GH_SECRET_SET.test(line) && SECRET_SET_STDIN_BODY.test(line)) {
+          violations.push(violation(file, "secret-set-stdin-body", `${label} runs the ${kind}: ${line.trim()} - the stdin body form stores a literal "-" as the secret when the pipe fails (the 2026-12-16 GH_APP_ID incident); pass the value as the direct argument, --body "value"`));
+        }
       }
     }
   }
@@ -721,6 +747,7 @@ function checkSteps(file, document, entries) {
     ...checkInterpolation(file, stepsOnly),
     ...checkCheckoutCredentials(file, stepsOnly),
     ...checkCurl(file, stepsOnly),
+    ...checkSecretSetBody(file, stepsOnly),
   ];
 }
 

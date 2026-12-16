@@ -28,7 +28,7 @@ This repository ships the foundation (governance files, the repo's own CI, the s
 | `tests/` | present | `node:test` suites (behavior tests, including negative fixtures and refusal matrices) |
 | `ci/` | present | python 3 stdlib modules: PR-title validation, version immutability |
 | `githooks/` | present | `pre-commit` (staged scan) and `pre-push` (pushed-range baselined scan, AzDO 2982) |
-| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared), the release workflow (`.github/workflows/release.yml`, the reusable App-bot flow callers invoke), and the mutation report (`.github/workflows/mutation-report.yml`, the reusable advisory StrykerJS report callers invoke, AzDO #2963) |
+| `.github/workflows/` | present | the repo's own CI, security, actionlint and CodeQL workflows, the verdict-gate demo (`.github/workflows/verdict-gate-demo.yml`, non-required, skipped until `RELEASE_JUDGE_BOT_LOGIN` is declared), the release workflow (`.github/workflows/release.yml`, the reusable App-bot flow callers invoke), the mutation report (`.github/workflows/mutation-report.yml`, the reusable advisory StrykerJS report callers invoke, AzDO #2963), and the secret probe (`.github/workflows/secret-probe.yml`, the reusable post-write shape probe callers invoke after a kit-driven secret write) |
 | `actions/` | present | composite actions (the policy scans every `action.yml` under it; only composite actions are accepted) |
 | `infra/` | present | CloudFormation templates |
 
@@ -98,6 +98,36 @@ This repository's own CI demonstrates the gate on its own pull requests: `.githu
   ```
 
   Tag grammar: a required prefix ending in `v` (`v` for the repo release tag, `<scope>/v` for scoped ones - the estate release-tag conventions), then strict `MAJOR.MINOR.PATCH`.
+
+## The secret-write guard, the post-write probe, and the staging-ref cleanup
+
+Three hardening surfaces born from the 2026-12-16 production incident: a `gh secret set --body -` run stored the literal one-character dash as `GH_APP_ID` (the stdin form silently stores `-` as the value when its stdin pipe fails), the mis-stored secret surfaced only at release time, and the staging-ref cleanup path failed on a missing `GH_TOKEN` while every other path had one. The kit's answers, in order:
+
+- **The guard (rule `secret-set-stdin-body`).** `scripts/workflow-policy.mjs` refuses the stdin-body form - a body flag whose value is exactly one dash (`--body -`, `--body "-"`, `--body=-`, `-b -`, `-b=-`, `-b-`) on a `gh secret set` command - in every run script and `with.script` input it scans, in workflows and composite actions alike. The working form is the direct argument:
+
+  ```sh
+  gh secret set GH_APP_ID --body "16543210"   # the working form
+  gh secret set GH_APP_ID --body -            # the forbidden stdin trap: stores a literal "-" on the failure path
+  ```
+
+  The rule is part of `npm run check:workflows`, so a workflow carrying the trap fails the kit's own `workflow-policy` job; the same check rides every caller's adopted policy. The intentional-stdin form (`gh secret set NAME < file`) is not flagged - the trap is the dash VALUE, not stdin itself.
+
+- **The probe (`scripts/release/secret-probe.mjs`, `probe` subcommand).** After any kit-driven secret write, the probe asserts the STORED value's shape - never the value itself: the always-on refusals (empty, the literal one-character dash, whitespace padding, control characters, non-strings), optional length bounds (`--min-length`, `--max-length`), and optional char classes (`--require digits,lowercase,uppercase,hex`; `hex` means every character a hex digit). Every refusal and the one-line ok summary carry masked evidence only (length and per-class counts), so the value never lands in a log. The value rides an environment variable (default `SECRET_PROBE_VALUE`) - it is never an argv flag, and passing one is the typed refusal:
+
+  ```sh
+  SECRET_PROBE_VALUE="$GH_APP_ID" node scripts/release/secret-probe.mjs probe --name GH_APP_ID --min-length 6 --require digits
+  ```
+
+  `.github/workflows/secret-probe.yml` is the probe as a reusable workflow: the caller binds the stored secret as the `value` secret, names it with `secret-name` (a label), and the job (read-only, `contents: read`, no API calls) runs the CLI probe - failing loud at write time instead of at release time. The kit-ref contract is the release workflow's documented one: pin the file by its full 40-hex commit SHA and pass THAT SAME SHA as the `kit-ref` input, with the caller shipping the shape test that refuses a pin/input disagreement.
+
+- **The staging-ref cleanup (`scripts/release/staging-cleanup.mjs`).** The deletion of a ref under `refs/staging/**` through the REST API, scoped to the staging namespace by construction (anything outside it is the typed `ref-parse` refusal, checked before any call can fire). Token handling is unconditional, never a silent skip: `--execute` reads the `GH_TOKEN` environment first and, when it is truly absent, refuses typed with the exact env fix (`export GH_TOKEN (a token with contents read/write on the repository)`) and exit 1 - the defect this fixes was the cleanup path failing on a missing `GH_TOKEN` while every other path had one. The dry run (the default) needs no token, makes no call, and says exactly what `--execute` would do; `--execute` of an already-absent ref is the idempotent "absent" noop (the release creator's 404-noop precedent); `--output` writes a GITHUB_OUTPUT-style `deleted=true|false`:
+
+  ```sh
+  node scripts/release/staging-cleanup.mjs --repo OWNER/REPO --ref staging/release-kit                    # dry run
+  GH_TOKEN=... node scripts/release/staging-cleanup.mjs --repo OWNER/REPO --ref staging/release-kit --execute
+  ```
+
+Every refusal across the three surfaces is one typed line in the house format `<tool> <component>: <problem>; input=<safe input>; remediation=<remediation>` - the input segment carries only safe values (the secret's NAME, the ref, the API path; never a secret value, never a token).
 
 ## The release workflow
 

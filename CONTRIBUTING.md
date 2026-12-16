@@ -29,7 +29,8 @@ Workflows **and** composite actions get the step rules. A workflow is any `.yml`
 - `shell: bash` on every `run:` step,
 - no `${{ github.event.* }}`, `github.head_ref`, `github.ref_name`, `github.ref`, `github.actor`, `inputs.*`, `env.*`, `steps.*.outputs.*`, `needs.*.outputs.*` or bare `github` expression inside a `run:` script or `with.script`; pass the value through the step's own `env:` and read it as `"$VAR"` (`matrix.*` and `steps.*.outcome` / `needs.*.result` are fine),
 - `persist-credentials: false` on every `actions/checkout`,
-- `curl` with `--proto '=https'` and `--tlsv1.2`.
+- `curl` with `--proto '=https'` and `--tlsv1.2`,
+- no `gh secret set` with the stdin-body form (rule `secret-set-stdin-body`: a body flag whose value is exactly one dash stores a literal `-` as the secret when the pipe fails - the 2026-12-16 GH_APP_ID incident; pass the value as the direct argument, `--body "value"`),
 
 Workflows **only** get the job rules:
 
