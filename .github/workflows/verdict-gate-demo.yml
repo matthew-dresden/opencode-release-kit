@@ -12,13 +12,43 @@
 # It stays non-required: the gate becomes binding only when the owner marks
 # `verdict-gate-demo` required in branch protection.
 #
-# Re-run surface: this workflow triggers on pull_request only. Unlike the
-# consumer callers it has no issue_comment re-run trigger, because the kit's
-# own workflow policy denies that privileged trigger (a comment is
-# outside-actor free text and the policy's allowlist for it is empty by
-# design). The demo is advisory and is re-run by hand or by a new push; the
-# consumer callers, the real enforcement surface, carry the guarded
-# issue_comment re-run.
+# Triggers: pull_request alone, with types opened/synchronize/reopened/
+# labeled. Every push to a pull request runs the gate fail-closed (the
+# typed refusal is the pending state), and every labeled event - including
+# labels that have nothing to do with the verdict - runs the full gate
+# again. There is deliberately NO label filter and NO skip branch beyond
+# the owner-controlled disarm: GitHub's documented required-status-check
+# semantics count a skipped job as Success ("A job is skipped by a
+# conditional -> the job reports Success"; successful check statuses are
+# success, skipped, and neutral), so a label-gated skip would let any
+# triage actor flip a RED gate to a skipped-as-success check on the head
+# sha once this job is marked required. The only skip that remains is
+# `vars.RELEASE_JUDGE_BOT_LOGIN != ''` - while the owner has not declared
+# the writer the demo is non-required and its skip is inert; once armed
+# (writer declared, the job marked required) the owner must keep the
+# variable set, or unsetting it disarms the gate to always-Success (the
+# README's arming paragraph records that dependency). The green-flip
+# moment is the driver-applied judge-panel-passed verdict label, but the
+# label only ARMS the run: the gate still reads the pull request's
+# comments through the GitHub API and requires the registered verdict
+# marker from the declared writer attesting the pull request's current
+# head sha - the marker AUTHORIZES, no label or comment ever bypasses it.
+# The privileged issue_comment re-run the first callers carried is being
+# retired everywhere (the estate companion PR
+# brimcapitalgroup/opencode-config-mac-dev#265 carries the same shape):
+# it is a zizmor dangerous-triggers finding (an outside actor authors the
+# comment text that causes the run), the kit's own workflow policy denies
+# it (PRIVILEGED_TRIGGERS, empty allowlist), and the estate's measured
+# run record for its caller workflow is 32 comment-triggered runs - 26
+# cancelled by the PR-numbered concurrency group, 5 typed-refusal
+# failures, 1 marker green-flip success - so the honest case for the
+# retirement is the untrusted-text surface, not a broken trigger. This
+# file names no privileged trigger in an executable line and reads no
+# comment content from the event.
+#
+# The concurrency group keys on the pull request number, so the push and
+# label runs of one pull request cancel each other: the newest event's
+# verdict is the one that lands.
 #
 # The step calls the kit's own composite action through the local path, so the
 # demo exercises the action code of the current pull request head. Consumer
@@ -29,6 +59,7 @@ name: Verdict Gate Demo
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -41,7 +72,7 @@ concurrency:
 
 jobs:
   verdict-gate-demo:
-    if: vars.RELEASE_JUDGE_BOT_LOGIN != ''
+    if: ${{ vars.RELEASE_JUDGE_BOT_LOGIN != '' }}
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
