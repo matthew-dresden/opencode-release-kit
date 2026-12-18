@@ -11,21 +11,31 @@
 //     comment text that causes the run), the kit's own workflow policy
 //     denies it for every kit workflow (PRIVILEGED_TRIGGERS, empty
 //     allowlist), and it never fired on the estate's measured record.
-//   - The job arms on the driver-applied `judge-panel-passed` label:
-//     every push to the pull request (opened/synchronize/reopened) runs
-//     the gate fail-closed (the typed refusal is the pending state the
-//     required check reports), and a labeled event runs only when the
-//     added label is exactly `judge-panel-passed` - any other label
-//     skips clean instead of spamming a duplicate refusal run. The
-//     label only ARMS the run; it never AUTHORIZES the pass.
+//   - The job arms on the owner-controlled writer variable and NEVER skips
+//     for any event reason: every push to the pull request
+//     (opened/synchronize/reopened) runs the gate fail-closed (the typed
+//     refusal is the pending state the required check reports), and every
+//     labeled event - including labels unrelated to the verdict - runs the
+//     full gate again. There is deliberately no label filter: GitHub's
+//     documented required-status-check semantics count a skipped job as
+//     Success ("A job is skipped by a conditional -> the job reports
+//     Success"; successful check statuses are success, skipped, and
+//     neutral), so a label-gated skip would let any triage actor flip a
+//     RED gate to a skipped-as-success check once this job is marked
+//     required. The only skip left is `vars.RELEASE_JUDGE_BOT_LOGIN != ''`
+//     - the owner's disarm decision, inert while the demo is
+//     non-required. The driver-applied `judge-panel-passed` verdict label
+//     is the green-flip moment, but the label only ARMS the run; it never
+//     AUTHORIZES the pass.
 //   - The marker contract is untouched: the gate module reads the pull
 //     request's comments through the GitHub API itself, and the pass
 //     still requires the registered `VERDICT-PANEL: APPROVED` marker
 //     from the one declared writer attesting the pull request's CURRENT
 //     head sha plus every required check concluded success on that head.
-//     The workflow text never reads comment content - `github.event.`
-//     surfaces beyond the pull request number appear nowhere - so a
-//     comment can never smuggle state into the run.
+//     The workflow's only `github.event.` surfaces are the pull request
+//     number (pr-number) - never comment content, never the label, never
+//     the comment-causing action - so a comment or a label can never
+//     smuggle state into the run.
 //   - The concurrency group keys on the pull request number, so the
 //     push-triggered and label-triggered runs of one pull request
 //     cancel each other: the newest event's verdict is the one that
@@ -60,13 +70,11 @@ const ACTION_PATH = "actions/verdict-gate";
 const actionText = readFileSync(path.join(REPO_ROOT, ACTION_PATH, "action.yml"), "utf8");
 
 const PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "labeled"];
-const ARMING_LABEL = "judge-panel-passed";
 const JOB_KEY = "verdict-gate-demo";
-const IF_SCALAR =
-  "${{ vars.RELEASE_JUDGE_BOT_LOGIN != '' && (github.event.action != 'labeled' || github.event.label.name == 'judge-panel-passed') }}";
+const IF_SCALAR = "${{ vars.RELEASE_JUDGE_BOT_LOGIN != '' }}";
 const MARKER_LITERAL = "VERDICT-PANEL: APPROVED";
 
-describe("the verdict-gate demo workflow (the label-armed dual-gate demonstration)", () => {
+describe("the verdict-gate demo workflow (the fail-closed dual-gate demonstration)", () => {
   it("passes the full workflow policy with zero violations", () => {
     assert.deepEqual(checkWorkflow(WORKFLOW_PATH, text), []);
   });
@@ -107,8 +115,19 @@ describe("the verdict-gate demo workflow (the label-armed dual-gate demonstratio
     );
   });
 
-  it("keeps the label-arming filter on the job: fail-closed on every push, judge-panel-passed only on labeled", () => {
+  it("keeps the fail-closed guard on the job: the owner-controlled disarm is the only skip", () => {
     assert.equal(workflow.jobs?.[JOB_KEY]?.if, IF_SCALAR);
+  });
+
+  it("never gates on the label: no judge-panel-passed reference in any executable line", () => {
+    const executable = toLines(text)
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    assert.equal(
+      executable.includes("judge-panel-passed"),
+      false,
+      "the arming label is doctrine in comments, never a mechanical input: a label-gated skip would be skipped-as-Success for a required check",
+    );
   });
 
   it("keeps the marker contract inputs: the literal, the declared writer, this pull request's number", () => {

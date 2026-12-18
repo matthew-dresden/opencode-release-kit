@@ -12,21 +12,33 @@
 # It stays non-required: the gate becomes binding only when the owner marks
 # `verdict-gate-demo` required in branch protection.
 #
-# Triggers: pull_request alone, with types opened/synchronize/reopened/labeled.
-# Every push to a pull request runs the gate fail-closed (the typed refusal is
-# the pending state), and a labeled event runs only when the added label is
-# the driver-applied `judge-panel-passed` verdict - the green-flip moment, the
-# same arming shape the consumer callers run. Any other label skips clean
-# instead of spamming a duplicate refusal run. The label only ARMS the run:
-# the gate still reads the pull request's comments through the GitHub API and
-# requires the registered verdict marker from the declared writer attesting
-# the pull request's current head sha - the marker AUTHORIZES, and the label
-# never bypasses it. The privileged issue_comment re-run the first callers
-# carried is retired everywhere: it is a zizmor dangerous-triggers finding
-# (an outside actor authors the comment text that causes the run), the kit's
-# own workflow policy denies it (PRIVILEGED_TRIGGERS, empty allowlist), and
-# it never fired on the estate's measured record. This file names no
-# privileged trigger and reads no comment content from the event.
+# Triggers: pull_request alone, with types opened/synchronize/reopened/
+# labeled. Every push to a pull request runs the gate fail-closed (the
+# typed refusal is the pending state), and every labeled event - including
+# labels that have nothing to do with the verdict - runs the full gate
+# again. There is deliberately NO label filter and NO skip branch beyond
+# the owner-controlled disarm: GitHub's documented required-status-check
+# semantics count a skipped job as Success ("A job is skipped by a
+# conditional -> the job reports Success"; successful check statuses are
+# success, skipped, and neutral), so a label-gated skip would let any
+# triage actor flip a RED gate to a skipped-as-success check on the head
+# sha once this job is marked required. The only skip that remains is
+# `vars.RELEASE_JUDGE_BOT_LOGIN != ''` - while the owner has not declared
+# the writer the demo is non-required and its skip is inert; once armed
+# (writer declared, the job marked required) the owner must keep the
+# variable set, or unsetting it disarms the gate to always-Success (the
+# arming runbook records that dependency). The green-flip moment is the
+# driver-applied judge-panel-passed verdict label, but the label only
+# ARMS the run: the gate still reads the pull request's comments through
+# the GitHub API and requires the registered verdict marker from the
+# declared writer attesting the pull request's current head sha - the
+# marker AUTHORIZES, no label or comment ever bypasses it. The privileged
+# issue_comment re-run the first callers carried is retired everywhere:
+# it is a zizmor dangerous-triggers finding (an outside actor authors the
+# comment text that causes the run), the kit's own workflow policy denies
+# it (PRIVILEGED_TRIGGERS, empty allowlist), and it never fired on the
+# estate's measured record. This file names no privileged trigger and
+# reads no comment content from the event.
 #
 # The concurrency group keys on the pull request number, so the push and
 # label runs of one pull request cancel each other: the newest event's
@@ -54,7 +66,7 @@ concurrency:
 
 jobs:
   verdict-gate-demo:
-    if: ${{ vars.RELEASE_JUDGE_BOT_LOGIN != '' && (github.event.action != 'labeled' || github.event.label.name == 'judge-panel-passed') }}
+    if: ${{ vars.RELEASE_JUDGE_BOT_LOGIN != '' }}
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
