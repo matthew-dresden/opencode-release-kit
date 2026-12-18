@@ -1,16 +1,22 @@
 // The verdict-gate demo workflow's own shape (.github/workflows/
 // verdict-gate-demo.yml): the kit's demonstration of the dual-gate merge
-// discipline, structurally identical to the consumer callers' verdict-gate
-// workflow so the demo exercises the exact production arming flow.
+// discipline, in the trigger shape the consumer callers are being moved to
+// (the estate companion change, brimcapitalgroup/opencode-config-mac-dev
+// #265), so the demo exercises the arming flow the estate is adopting.
 //
 // The trigger contract pinned here (the label-arming redesign):
 //   - The ONLY trigger is pull_request with types
 //     [opened, synchronize, reopened, labeled]. The retired
-//     `issue_comment` re-run appears nowhere in the file: it is a
+//     `issue_comment` re-run appears in no executable line of the file
+//     (the header comment narrates the retirement): it is a
 //     zizmor dangerous-triggers finding (an outside actor authors the
 //     comment text that causes the run), the kit's own workflow policy
 //     denies it for every kit workflow (PRIVILEGED_TRIGGERS, empty
-//     allowlist), and it never fired on the estate's measured record.
+//     allowlist), and the estate's measured run record for its caller
+//     workflow - 32 comment-triggered runs: 26 cancelled by the
+//     concurrency group, 5 typed-refusal failures, 1 marker green-flip
+//     success - shows the honest case is the untrusted-text surface, not
+//     a broken trigger.
 //   - The job arms on the owner-controlled writer variable and NEVER skips
 //     for any event reason: every push to the pull request
 //     (opened/synchronize/reopened) runs the gate fail-closed (the typed

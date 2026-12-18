@@ -27,18 +27,24 @@
 # the writer the demo is non-required and its skip is inert; once armed
 # (writer declared, the job marked required) the owner must keep the
 # variable set, or unsetting it disarms the gate to always-Success (the
-# arming runbook records that dependency). The green-flip moment is the
-# driver-applied judge-panel-passed verdict label, but the label only
-# ARMS the run: the gate still reads the pull request's comments through
-# the GitHub API and requires the registered verdict marker from the
-# declared writer attesting the pull request's current head sha - the
-# marker AUTHORIZES, no label or comment ever bypasses it. The privileged
-# issue_comment re-run the first callers carried is retired everywhere:
+# README's arming paragraph records that dependency). The green-flip
+# moment is the driver-applied judge-panel-passed verdict label, but the
+# label only ARMS the run: the gate still reads the pull request's
+# comments through the GitHub API and requires the registered verdict
+# marker from the declared writer attesting the pull request's current
+# head sha - the marker AUTHORIZES, no label or comment ever bypasses it.
+# The privileged issue_comment re-run the first callers carried is being
+# retired everywhere (the estate companion PR
+# brimcapitalgroup/opencode-config-mac-dev#265 carries the same shape):
 # it is a zizmor dangerous-triggers finding (an outside actor authors the
 # comment text that causes the run), the kit's own workflow policy denies
-# it (PRIVILEGED_TRIGGERS, empty allowlist), and it never fired on the
-# estate's measured record. This file names no privileged trigger and
-# reads no comment content from the event.
+# it (PRIVILEGED_TRIGGERS, empty allowlist), and the estate's measured
+# run record for its caller workflow is 32 comment-triggered runs - 26
+# cancelled by the PR-numbered concurrency group, 5 typed-refusal
+# failures, 1 marker green-flip success - so the honest case for the
+# retirement is the untrusted-text surface, not a broken trigger. This
+# file names no privileged trigger in an executable line and reads no
+# comment content from the event.
 #
 # The concurrency group keys on the pull request number, so the push and
 # label runs of one pull request cancel each other: the newest event's
