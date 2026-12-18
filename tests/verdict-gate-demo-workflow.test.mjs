@@ -1,0 +1,128 @@
+// The verdict-gate demo workflow's own shape (.github/workflows/
+// verdict-gate-demo.yml): the kit's demonstration of the dual-gate merge
+// discipline, structurally identical to the consumer callers' verdict-gate
+// workflow so the demo exercises the exact production arming flow.
+//
+// The trigger contract pinned here (the label-arming redesign):
+//   - The ONLY trigger is pull_request with types
+//     [opened, synchronize, reopened, labeled]. The retired
+//     `issue_comment` re-run appears nowhere in the file: it is a
+//     zizmor dangerous-triggers finding (an outside actor authors the
+//     comment text that causes the run), the kit's own workflow policy
+//     denies it for every kit workflow (PRIVILEGED_TRIGGERS, empty
+//     allowlist), and it never fired on the estate's measured record.
+//   - The job arms on the driver-applied `judge-panel-passed` label:
+//     every push to the pull request (opened/synchronize/reopened) runs
+//     the gate fail-closed (the typed refusal is the pending state the
+//     required check reports), and a labeled event runs only when the
+//     added label is exactly `judge-panel-passed` - any other label
+//     skips clean instead of spamming a duplicate refusal run. The
+//     label only ARMS the run; it never AUTHORIZES the pass.
+//   - The marker contract is untouched: the gate module reads the pull
+//     request's comments through the GitHub API itself, and the pass
+//     still requires the registered `VERDICT-PANEL: APPROVED` marker
+//     from the one declared writer attesting the pull request's CURRENT
+//     head sha plus every required check concluded success on that head.
+//     The workflow text never reads comment content - `github.event.`
+//     surfaces beyond the pull request number appear nowhere - so a
+//     comment can never smuggle state into the run.
+//   - The concurrency group keys on the pull request number, so the
+//     push-triggered and label-triggered runs of one pull request
+//     cancel each other: the newest event's verdict is the one that
+//     lands.
+//
+// House idiom (the secret-probe-workflow.test.mjs precedent): the yaml
+// parser for structure, checkWorkflow for the policy, assertions over the
+// parsed document; node:test describe/it and node:assert/strict only.
+//
+// Run: node --test tests/verdict-gate-demo-workflow.test.mjs
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { parseDocument } from "yaml";
+
+import { checkWorkflow } from "../scripts/workflow-policy.mjs";
+import { REPO_ROOT } from "./helpers/fixtures.mjs";
+
+// toLines - the workflow text as its lines (the executable-text scoping for
+// the trigger-token rows: the header comment may narrate the retirement, an
+// executable line may not carry the token).
+const toLines = (source) => source.split("\n");
+
+const WORKFLOW_PATH = ".github/workflows/verdict-gate-demo.yml";
+const text = readFileSync(path.join(REPO_ROOT, WORKFLOW_PATH), "utf8");
+const document = parseDocument(text);
+const workflow = document.toJS();
+
+const ACTION_PATH = "actions/verdict-gate";
+const actionText = readFileSync(path.join(REPO_ROOT, ACTION_PATH, "action.yml"), "utf8");
+
+const PULL_REQUEST_TYPES = ["opened", "synchronize", "reopened", "labeled"];
+const ARMING_LABEL = "judge-panel-passed";
+const JOB_KEY = "verdict-gate-demo";
+const IF_SCALAR =
+  "${{ vars.RELEASE_JUDGE_BOT_LOGIN != '' && (github.event.action != 'labeled' || github.event.label.name == 'judge-panel-passed') }}";
+const MARKER_LITERAL = "VERDICT-PANEL: APPROVED";
+
+describe("the verdict-gate demo workflow (the label-armed dual-gate demonstration)", () => {
+  it("passes the full workflow policy with zero violations", () => {
+    assert.deepEqual(checkWorkflow(WORKFLOW_PATH, text), []);
+  });
+
+  it("triggers on pull_request alone, with the four arming types in order", () => {
+    assert.deepEqual(Object.keys(workflow.on ?? {}), ["pull_request"], "pull_request is the only trigger");
+    assert.deepEqual(workflow.on.pull_request.types, PULL_REQUEST_TYPES);
+  });
+
+  it("carries no issue_comment re-run and no other privileged trigger in any executable line", () => {
+    const executable = toLines(text)
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    assert.equal(
+      executable.includes("issue_comment"),
+      false,
+      "the retired issue_comment trigger appears in no executable line (the header comment may narrate the retirement)",
+    );
+    assert.equal(executable.includes("pull_request_target"), false);
+    assert.equal(executable.includes("workflow_run"), false);
+  });
+
+  it("never reads comment content from the event: the marker is read through the API by the gate module", () => {
+    assert.equal(
+      text.includes("github.event.comment"),
+      false,
+      "comment text must never enter the workflow context; the module fetches the comments itself",
+    );
+    assert.equal(
+      actionText.includes("github.event.comment"),
+      false,
+      "the composite action carries no comment-content surface either",
+    );
+    assert.match(
+      actionText,
+      /run:\s*node "\$GITHUB_ACTION_PATH\/verdict-gate\.mjs"/,
+      "the gate step runs the module that walks the comments API",
+    );
+  });
+
+  it("keeps the label-arming filter on the job: fail-closed on every push, judge-panel-passed only on labeled", () => {
+    assert.equal(workflow.jobs?.[JOB_KEY]?.if, IF_SCALAR);
+  });
+
+  it("keeps the marker contract inputs: the literal, the declared writer, this pull request's number", () => {
+    const steps = workflow.jobs?.[JOB_KEY]?.steps ?? [];
+    const gate = steps.find((step) => typeof step?.uses === "string" && step.uses.startsWith(`./${ACTION_PATH}`));
+    assert.ok(gate, "the demo calls the local composite action of the current head");
+    assert.equal(gate.with?.marker, MARKER_LITERAL);
+    assert.equal(gate.with?.writer, "${{ vars.RELEASE_JUDGE_BOT_LOGIN }}");
+    assert.equal(gate.with?.["pr-number"], "${{ github.event.pull_request.number }}");
+    assert.equal(gate.with?.repo, "matthew-dresden/opencode-release-kit");
+  });
+
+  it("keys the concurrency group on the pull request number so push and label runs cancel each other", () => {
+    assert.equal(workflow.concurrency?.group, `verdict-gate-demo-\${{ github.event.pull_request.number }}`);
+    assert.equal(workflow.concurrency?.["cancel-in-progress"], true);
+  });
+});

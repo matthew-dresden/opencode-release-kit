@@ -12,13 +12,25 @@
 # It stays non-required: the gate becomes binding only when the owner marks
 # `verdict-gate-demo` required in branch protection.
 #
-# Re-run surface: this workflow triggers on pull_request only. Unlike the
-# consumer callers it has no issue_comment re-run trigger, because the kit's
-# own workflow policy denies that privileged trigger (a comment is
-# outside-actor free text and the policy's allowlist for it is empty by
-# design). The demo is advisory and is re-run by hand or by a new push; the
-# consumer callers, the real enforcement surface, carry the guarded
-# issue_comment re-run.
+# Triggers: pull_request alone, with types opened/synchronize/reopened/labeled.
+# Every push to a pull request runs the gate fail-closed (the typed refusal is
+# the pending state), and a labeled event runs only when the added label is
+# the driver-applied `judge-panel-passed` verdict - the green-flip moment, the
+# same arming shape the consumer callers run. Any other label skips clean
+# instead of spamming a duplicate refusal run. The label only ARMS the run:
+# the gate still reads the pull request's comments through the GitHub API and
+# requires the registered verdict marker from the declared writer attesting
+# the pull request's current head sha - the marker AUTHORIZES, and the label
+# never bypasses it. The privileged issue_comment re-run the first callers
+# carried is retired everywhere: it is a zizmor dangerous-triggers finding
+# (an outside actor authors the comment text that causes the run), the kit's
+# own workflow policy denies it (PRIVILEGED_TRIGGERS, empty allowlist), and
+# it never fired on the estate's measured record. This file names no
+# privileged trigger and reads no comment content from the event.
+#
+# The concurrency group keys on the pull request number, so the push and
+# label runs of one pull request cancel each other: the newest event's
+# verdict is the one that lands.
 #
 # The step calls the kit's own composite action through the local path, so the
 # demo exercises the action code of the current pull request head. Consumer
@@ -29,6 +41,7 @@ name: Verdict Gate Demo
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -41,7 +54,7 @@ concurrency:
 
 jobs:
   verdict-gate-demo:
-    if: vars.RELEASE_JUDGE_BOT_LOGIN != ''
+    if: ${{ vars.RELEASE_JUDGE_BOT_LOGIN != '' && (github.event.action != 'labeled' || github.event.label.name == 'judge-panel-passed') }}
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
