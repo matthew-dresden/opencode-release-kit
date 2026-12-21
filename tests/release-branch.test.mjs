@@ -11,8 +11,9 @@
 // so the release pull request's diff (and its squash merge) is exactly the
 // release files whatever the existing tip was - the property the tree-level
 // suite below proves through a stateful fake of the git-data surface, then
-// cross-checks row by row through real git on a scratch repository. Every
-// GitHub call rides an injected fetch; no test reaches the network.
+// cross-checks on every refreshed or created row through real git on a
+// scratch repository. Every GitHub call rides an injected fetch; no test
+// reaches the network.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -56,7 +57,6 @@ const FILES = [
   { path: "package.json", content: '{\n  "version": "1.3.0"\n}\n' },
   { path: "CHANGELOG.md", content: "# Changelog\n\n## [1.3.0] - 2026-12-13\n" },
 ];
-const OTHER = (path) => FILES.find((file) => file.path === path).content.replace("1.3.0", "1.2.3");
 
 describe("publishReleaseBranch (the API branch publisher through an injected fetch)", () => {
   it("creates the branch when the ref does not exist and asserts the payload chain", async () => {
@@ -174,6 +174,7 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
   it("refuses, typed, a tree create that carries no usable sha (nothing is compared against it, no commit is posted)", async () => {
     const { fetchImpl, record } = fakeApi([
       ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, ok({ object: { sha: shaTip } })],
+      ["GET", `/git/commits/${shaTip}$`, ok({ tree_sha: treeOld })],
       ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeBase })],
       ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
       ["POST", `/git/trees$`, ok({})],
@@ -182,12 +183,50 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
       () => publishReleaseBranch({ repo: "o/r", branch: "release/v1.3.0", baseSha: shaBase, message: "m", files: FILES, token: "t", fetchImpl }),
       (error) => {
         assert.ok(error instanceof ReleaseBranchError);
-        assert.match(error.message, /^release-branch api: the created tree carries no usable sha; input=undefined; /);
+        assert.match(error.message, /^release-branch api: the created tree carries no usable sha; input=\/git\/trees; /);
         return true;
       },
     );
     assert.ok(record.filter((entry) => entry.method === "POST" && entry.path === "/git/commits").length === 0, "no commit may be posted on a tree with no sha");
-    assert.ok(record.filter((entry) => entry.path === `/git/commits/${shaTip}`).length === 0, "the tip's tree is never read on a tree that cannot be named");
+  });
+
+  it("refuses, typed, a commit create that carries no usable sha (the branch ref is never written)", async () => {
+    const { fetchImpl, record } = fakeApi([
+      ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, notFound],
+      ["GET", `/contents/package\\.json`, notFound],
+      ["GET", `/contents/CHANGELOG\\.md`, notFound],
+      ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeOld })],
+      ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
+      ["POST", `/git/trees$`, ok({ sha: treeNew })],
+      ["POST", `/git/commits$`, ok({})],
+    ]);
+    await assert.rejects(
+      () => publishReleaseBranch({ repo: "o/r", branch: "release/v1.3.0", baseSha: shaBase, message: "chore(release): v1.3.0", files: FILES, token: "t", fetchImpl }),
+      (error) => {
+        assert.ok(error instanceof ReleaseBranchError);
+        assert.match(error.message, /^release-branch api: the created commit carries no usable sha; input=\/git\/commits; /);
+        return true;
+      },
+    );
+    assert.ok(record.filter((entry) => entry.path === "/git/refs" || entry.method === "PATCH").length === 0, "no branch ref may be written for a commit with no sha");
+  });
+
+  it("refuses, typed, a tip commit that cannot be read, before any blob or tree is posted", async () => {
+    const { fetchImpl, record } = fakeApi([
+      ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, ok({ object: { sha: shaTip } })],
+      ["GET", `/git/commits/${shaTip}$`, async () => ({ ok: false, status: 500, json: async () => ({ message: "Server Error" }) })],
+      // Routable on purpose: an order that posts the blobs and the tree
+      // before reading the tip must fail the assertion below, not the
+      // fake's route table.
+      ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeBase })],
+      ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
+      ["POST", `/git/trees$`, ok({ sha: treeNew })],
+    ]);
+    await assert.rejects(
+      () => publishReleaseBranch({ repo: "o/r", branch: "release/v1.3.0", baseSha: shaBase, message: "m", files: FILES, token: "t", fetchImpl }),
+      /release-branch api: the tip tree read request answered 500/,
+    );
+    assert.equal(record.filter((entry) => entry.method === "POST").length, 0, "nothing is posted before the tip's tree has been read: an unreadable tip must leave no unreferenced blob or tree behind");
   });
 
   it("refuses nothing-to-release when the branch is absent and the files equal the base's contents, typed", async () => {
@@ -601,7 +640,7 @@ describe("the release pull request's diff equals only the release files (tree le
     assert.equal(result.action, "updated", "ancestry that looks current must not keep a stale tree in place");
     const expected = Object.entries({ ...MOVED_MAIN, ...RELEASE }).sort(([a], [b]) => (a < b ? -1 : 1));
     assert.deepEqual([...gh.contentsAt(result.commitSha)].sort(([a], [b]) => (a < b ? -1 : 1)), expected, "the refreshed tree is the base tip's tree with the release files laid over it");
-    assert.deepEqual(gh.commits.get(result.commitSha).parents, [before, main], "the old tip stays the first parent: a fast-forward, never a force move");
+    assert.deepEqual(gh.commits.get(result.commitSha).parents, [before, main], "the old tip stays a parent (the first, to keep the branch's first-parent line): a fast-forward, never a force move");
     assertReleaseDiffOnly(gh, main, result.commitSha, "the pre-fix publisher's stale refresh");
     assertGitAgrees(gh, main, result.commitSha, "the pre-fix publisher's stale refresh");
   });
@@ -637,6 +676,16 @@ describe("the release pull request's diff equals only the release files (tree le
     },
     { name: "the base tip itself, when the release files already equal the base's contents", mainFiles: { ...MOVED_MAIN, ...RELEASE }, tip: (gh, { main }) => main, outcome: "noop" },
     { name: "absent, when the release files already equal the base's contents", mainFiles: { ...MOVED_MAIN, ...RELEASE }, tip: null, outcome: "nothing-to-release" },
+    // The nothing-to-release refusal needs EVERY release file to equal the
+    // base's contents: one row per release file in which that file alone
+    // still differs (the others already equal the base) - each must create
+    // the branch, never refuse.
+    ...RELEASE_FILES.map(({ path }, index) => ({
+      name: `absent, when only ${path} still differs from the base's contents (the nothing-to-release refusal needs every release file to match)`,
+      mainFiles: { ...MOVED_MAIN, ...Object.fromEntries(RELEASE_FILES.filter((_, other) => other !== index).map(({ path: at }) => [at, RELEASE[at]])) },
+      tip: null,
+      outcome: "created",
+    })),
   ];
   for (const { name, tip, outcome, mainFiles } of cases) {
     it(`keeps the property when the existing release tip is ${name}`, async () => {

@@ -14,9 +14,10 @@
 //     and the ref is PATCHed, never force-moved;
 //   - the noop is decided by CONTENT: the run builds the tree it would
 //     commit (the base's tree plus the release files) and answers noop,
-//     creating nothing, only when the existing tip's tree IS that tree. Any
-//     other tip - cut before the base moved, refreshed by the pre-fix
-//     publisher, extended by hand - is refreshed; ancestry decides nothing;
+//     creating nothing, only when the existing tip's tree IS that tree. A
+//     tip whose tree differs - one cut from an older base, one refreshed by
+//     the pre-fix publisher, one extended by hand - is refreshed; ancestry
+//     decides nothing;
 //   - the ref is re-read after the patch: a tip that no longer points at the
 //     new commit is the typed race refusal (a lost update never passes
 //     silently).
@@ -138,9 +139,14 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
       "the release PR only opens when the release content changes; a caller computing no change must not publish",
     )
   }
+  // The tip's tree is read BEFORE anything is posted: a tip commit that
+  // cannot be read refuses here and leaves no unreferenced blob or tree
+  // behind. (A commit's tree sha never changes, so reading it first decides
+  // nothing early.) It is read for one purpose only - to be compared with
+  // the tree built below.
+  const tipTree = existingTipSha === null ? null : await commitTreeOf(existingTipSha, "tip tree read")
   // The tree ALWAYS grows from the base commit's tree, never from the
-  // existing tip's (the header says why). The tip's tree is read below for
-  // one purpose only: to be compared with this one.
+  // existing tip's (the header says why).
   const baseTree = await commitTreeOf(baseSha, "base commit read")
   const blobShas = []
   for (const file of files) {
@@ -148,10 +154,13 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
     blobShas.push({ path: file.path, mode: "100644", type: "blob", sha: blob.sha })
   }
   const newTree = await call("/git/trees", "tree create", { method: "POST", body: { base_tree: baseTree, tree: blobShas } })
+  // Each refusal below echoes the failing API PATH, never a field of the
+  // answer (the github-api.mjs contract: a response field is neither known
+  // safe nor bounded).
   if (typeof newTree?.sha !== "string" || SHA_PATTERN.test(newTree.sha) === false) {
-    throw new ReleaseBranchError("api", "the created tree carries no usable sha", String(newTree?.sha), "check the repository and the token scopes, then re-run")
+    throw new ReleaseBranchError("api", "the created tree carries no usable sha", "/git/trees", "check the repository and the token scopes, then re-run")
   }
-  if (existingTipSha !== null && (await commitTreeOf(existingTipSha, "tip tree read")) === newTree.sha) {
+  if (tipTree === newTree.sha) {
     // The noop is decided by CONTENT: the tip's tree IS the tree this run
     // just built - the base tip's tree with exactly these release files laid
     // over it - so a commit pointing at it would change nothing. Ancestry
@@ -180,7 +189,7 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
   const commit = await call("/git/commits", "commit create", { method: "POST", body: commitBody })
   const newSha = commit.sha
   if (typeof newSha !== "string" || SHA_PATTERN.test(newSha) === false) {
-    throw new ReleaseBranchError("api", "the created commit carries no usable sha", String(newSha), "check the repository and the token scopes, then re-run")
+    throw new ReleaseBranchError("api", "the created commit carries no usable sha", "/git/commits", "check the repository and the token scopes, then re-run")
   }
   // With signing on, a 2xx is not success: GitHub answers the commit's
   // verification verdict in the same response, and an unregistered key or a
