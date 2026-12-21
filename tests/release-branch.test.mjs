@@ -2,21 +2,21 @@
 // publisher (the git-facing equivalent of the sibling repos'
 // publish_release_branch machinery, rebuilt on the REST API): a branch is
 // created once at the base commit or fast-forwarded by construction (the new
-// commit's parents name the current tip), never force-moved; a tip that
-// already carries exactly the given contents is the read-only noop of an
-// idempotent re-run ONLY when it was written against the current base; an
-// absent branch whose files equal the base's contents is the typed
-// nothing-to-release refusal; a lost update race is refused typed after
-// re-reading the ref. Every commit written carries the BASE tip's tree plus
-// the release files, so the release pull request's diff (and its squash
-// merge) is exactly the release files whatever the existing tip was - the
-// property the tree-level suite below proves through a stateful fake of the
-// git-data surface, then cross-checks through real git on a scratch
-// repository. Every GitHub call rides an injected fetch; no test reaches the
-// network.
+// commit names the current tip as a parent), never force-moved; a tip is the
+// noop of an idempotent re-run ONLY when its tree is the tree this run builds
+// for the current base (content decides, never ancestry); an absent branch
+// whose files equal the base's contents is the typed nothing-to-release
+// refusal; a lost update race is refused typed after re-reading the ref.
+// Every commit written carries the BASE tip's tree plus the release files,
+// so the release pull request's diff (and its squash merge) is exactly the
+// release files whatever the existing tip was - the property the tree-level
+// suite below proves through a stateful fake of the git-data surface, then
+// cross-checks row by row through real git on a scratch repository. Every
+// GitHub call rides an injected fetch; no test reaches the network.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { devNull } from "node:os";
 import { after, describe, it } from "node:test";
 
 import { publishReleaseBranch, ReleaseBranchError } from "../scripts/release/release-branch.mjs";
@@ -30,6 +30,7 @@ const shaNew = "c".repeat(40);
 const shaNewer = "d".repeat(40);
 const treeOld = "1".repeat(40);
 const treeBase = "2".repeat(40);
+const treeNew = "8".repeat(40);
 
 // A scripted fake of the GitHub REST surface: answers from a queue of
 // answers per method+path pattern and records every call. `fetchImpl` is the
@@ -65,7 +66,7 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
       ["GET", `/contents/CHANGELOG\\.md`, notFound],
       ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeOld })],
       ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
-      ["POST", `/git/trees$`, ok({ sha: "8".repeat(40) })],
+      ["POST", `/git/trees$`, ok({ sha: treeNew })],
       ["POST", `/git/commits$`, ok({ sha: shaNew })],
       ["POST", `/git/refs$`, ok({ ref: "refs/heads/release/v1.3.0" })],
     ]);
@@ -94,14 +95,10 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
     let tip = shaTip;
     const { fetchImpl, record } = fakeApi([
       ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, () => ok({ object: { sha: tip } })()],
-      ["GET", `/contents/package\\.json`, contents(OTHER("package.json"))],
-      ["GET", `/contents/CHANGELOG\\.md`, contents(OTHER("CHANGELOG.md"))],
       ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeBase })],
-      // Routable on purpose: a refresh that reads the stale tip for its tree
-      // must fail the assertions below, not the fake's route table.
       ["GET", `/git/commits/${shaTip}$`, ok({ tree_sha: treeOld })],
       ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
-      ["POST", `/git/trees$`, ok({ sha: "8".repeat(40) })],
+      ["POST", `/git/trees$`, ok({ sha: treeNew })],
       ["POST", `/git/commits$`, ok({ sha: shaNew })],
       ["PATCH", `/git/refs/heads/release/v1\\.3\\.0$`, () => {
         tip = shaNew;
@@ -120,7 +117,7 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
     assert.deepEqual(result, { action: "updated", branch: "release/v1.3.0", commitSha: shaNew });
     const tree = record.find((entry) => entry.path === "/git/trees");
     assert.equal(tree.body.base_tree, treeBase, "the refreshed tree grows from the BASE commit's tree");
-    assert.ok(!record.some((entry) => entry.path === `/git/commits/${shaTip}`), "a refresh never reads the stale tip for its tree");
+    assert.notEqual(tree.body.base_tree, treeOld, "never from the stale release tip's tree: the tip's tree sha is read only to compare (it differs here, so the tip is refreshed)");
     const commit = record.filter((entry) => entry.path === "/git/commits").pop();
     assert.deepEqual(commit.body.parents, [shaTip, shaBase], "the update merges the base in (no force, FF by construction)");
     const patch = record.find((entry) => entry.method === "PATCH");
@@ -133,11 +130,9 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
     let tip = shaBase;
     const { fetchImpl, record } = fakeApi([
       ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, () => ok({ object: { sha: tip } })()],
-      ["GET", `/contents/package\\.json`, contents(OTHER("package.json"))],
-      ["GET", `/contents/CHANGELOG\\.md`, contents(OTHER("CHANGELOG.md"))],
       ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeOld })],
       ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
-      ["POST", `/git/trees$`, ok({ sha: "8".repeat(40) })],
+      ["POST", `/git/trees$`, ok({ sha: treeNew })],
       ["POST", `/git/commits$`, ok({ sha: shaNew })],
       ["PATCH", `/git/refs/heads/release/v1\\.3\\.0$`, () => {
         tip = shaNew;
@@ -158,43 +153,41 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
     assert.equal(record.find((entry) => entry.path === "/git/trees").body.base_tree, treeOld, "the tree grows from the base commit's tree here too");
   });
 
-  it("is a read-only noop when the tip already carries exactly the given contents and was written against the current base (idempotent re-run)", async () => {
-    const { fetchImpl, record } = fakeApi([
-      ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, ok({ object: { sha: shaTip } })],
-      ["GET", `/contents/package\\.json`, contents(FILES[0].content)],
-      ["GET", `/contents/CHANGELOG\\.md`, contents(FILES[1].content)],
-      ["GET", `/git/commits/${shaTip}$`, ok({ tree_sha: treeOld, parents: [{ sha: shaBase }] })],
-    ]);
-    const result = await publishReleaseBranch({
-      repo: "o/r",
-      branch: "release/v1.3.0",
-      baseSha: shaBase,
-      message: "m",
-      files: FILES,
-      token: "t",
-      fetchImpl,
-    });
-    assert.deepEqual(result, { action: "noop", branch: "release/v1.3.0", commitSha: shaTip });
-    assert.ok(record.some((entry) => entry.path === `/git/commits/${shaTip}`), "the noop reads the tip's parents: only a tip written against the current base is left in place");
-    assert.equal(record.filter((entry) => entry.method === "PATCH").length, 0, "a noop never writes");
-    assert.equal(record.filter((entry) => entry.method === "POST").length, 0, "a noop creates no blobs, trees or commits");
-  });
-
-  it("refuses, typed, a tip commit whose answer carries no parents list (the noop check cannot be made)", async () => {
+  it("refuses, typed, a tip commit whose answer carries no tree sha (the noop cannot be decided)", async () => {
     const { fetchImpl } = fakeApi([
       ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, ok({ object: { sha: shaTip } })],
-      ["GET", `/contents/package\\.json`, contents(FILES[0].content)],
-      ["GET", `/contents/CHANGELOG\\.md`, contents(FILES[1].content)],
-      ["GET", `/git/commits/${shaTip}$`, ok({ tree_sha: treeOld })],
+      ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeBase })],
+      ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
+      ["POST", `/git/trees$`, ok({ sha: treeNew })],
+      ["GET", `/git/commits/${shaTip}$`, ok({ parents: [{ sha: shaBase }] })],
     ]);
     await assert.rejects(
       () => publishReleaseBranch({ repo: "o/r", branch: "release/v1.3.0", baseSha: shaBase, message: "m", files: FILES, token: "t", fetchImpl }),
       (error) => {
         assert.ok(error instanceof ReleaseBranchError);
-        assert.match(error.message, /^release-branch api: the tip commit carries no parents list; input=b{40}; /);
+        assert.match(error.message, /^release-branch api: the commit carries no tree sha; input=b{40}; /);
         return true;
       },
     );
+  });
+
+  it("refuses, typed, a tree create that carries no usable sha (nothing is compared against it, no commit is posted)", async () => {
+    const { fetchImpl, record } = fakeApi([
+      ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, ok({ object: { sha: shaTip } })],
+      ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeBase })],
+      ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
+      ["POST", `/git/trees$`, ok({})],
+    ]);
+    await assert.rejects(
+      () => publishReleaseBranch({ repo: "o/r", branch: "release/v1.3.0", baseSha: shaBase, message: "m", files: FILES, token: "t", fetchImpl }),
+      (error) => {
+        assert.ok(error instanceof ReleaseBranchError);
+        assert.match(error.message, /^release-branch api: the created tree carries no usable sha; input=undefined; /);
+        return true;
+      },
+    );
+    assert.ok(record.filter((entry) => entry.method === "POST" && entry.path === "/git/commits").length === 0, "no commit may be posted on a tree with no sha");
+    assert.ok(record.filter((entry) => entry.path === `/git/commits/${shaTip}`).length === 0, "the tip's tree is never read on a tree that cannot be named");
   });
 
   it("refuses nothing-to-release when the branch is absent and the files equal the base's contents, typed", async () => {
@@ -223,25 +216,6 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
     assert.equal(record.filter((entry) => entry.method === "POST").length, 0);
   });
 
-  it("detects a one-file difference against the tip (a partial re-run still updates)", async () => {
-    let tip = shaTip;
-    const { fetchImpl } = fakeApi([
-      ["GET", `/git/ref/heads/release/v1\\.3\\.0$`, () => ok({ object: { sha: tip } })()],
-      ["GET", `/contents/package\\.json`, contents(FILES[0].content)],
-      ["GET", `/contents/CHANGELOG\\.md`, contents(OTHER("CHANGELOG.md"))],
-      ["GET", `/git/commits/[0-9a-f]{40}$`, ok({ tree_sha: treeOld })],
-      ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
-      ["POST", `/git/trees$`, ok({ sha: "8".repeat(40) })],
-      ["POST", `/git/commits$`, ok({ sha: shaNew })],
-      ["PATCH", `/git/refs/heads/release/v1\\.3\\.0$`, () => {
-        tip = shaNew;
-        return ok({ object: { sha: shaNew } })();
-      }],
-    ]);
-    const result = await publishReleaseBranch({ repo: "o/r", branch: "release/v1.3.0", baseSha: shaBase, message: "m", files: FILES, token: "t", fetchImpl });
-    assert.equal(result.action, "updated");
-  });
-
   it("refuses a lost update race after the patch (the ref no longer points at the new commit), typed", async () => {
     let reads = 0;
     const { fetchImpl } = fakeApi([
@@ -249,11 +223,10 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
         reads += 1;
         return ok({ object: { sha: reads === 1 ? shaTip : shaNewer } })();
       }],
-      ["GET", `/contents/package\\.json`, contents(OTHER("package.json"))],
-      ["GET", `/contents/CHANGELOG\\.md`, contents(OTHER("CHANGELOG.md"))],
-      ["GET", `/git/commits/[0-9a-f]{40}$`, ok({ tree_sha: treeOld })],
+      ["GET", `/git/commits/${shaBase}$`, ok({ tree_sha: treeBase })],
+      ["GET", `/git/commits/${shaTip}$`, ok({ tree_sha: treeOld })],
       ["POST", `/git/blobs$`, ok({ sha: "9".repeat(40) })],
-      ["POST", `/git/trees$`, ok({ sha: "8".repeat(40) })],
+      ["POST", `/git/trees$`, ok({ sha: treeNew })],
       ["POST", `/git/commits$`, ok({ sha: shaNew })],
       ["PATCH", `/git/refs/heads/release/v1\\.3\\.0$`, ok({ object: { sha: shaNew } })],
     ]);
@@ -323,37 +296,48 @@ describe("publishReleaseBranch (the API branch publisher through an injected fet
 // A pull request's diff is measured from the merge base - here the base tip
 // itself - so the pull request showed every path as the OLDER main had it
 // (files that reached the base after the cut reverted, removed files
-// resurrected), and the squash merge, which takes the head's tree, would
-// have applied exactly that. The property, for ANY existing release tip:
-// the base tip is the refreshed head or one of its ancestors, and
-// compare(base, head) touches only the release files.
+// resurrected), and the squash merge, which takes the head's tree while the
+// base tip is the merge base, would have applied exactly that. The
+// property, for ANY existing release tip: the base tip is the refreshed
+// head or one of its ancestors, and compare(base, head) touches only the
+// release files.
 
 // fakeGitHub - a STATEFUL fake of the git-data REST surface the publisher
 // writes through: blobs; trees as flat path -> blob maps that grow from
 // base_tree the way the trees API documents (the base's entries, then the
 // posted ones); commits (a tree and parents); refs, carrying the
 // fast-forward rule of a non-forced PATCH. Object shas derive from the
-// object's content, as git's do, so two equal trees share one sha. A test
-// seeds a history, runs the publisher and reads the tree of ANY commit back
-// - the pull request's "files changed" view, at the tree level. Every call
-// is recorded as { method, path, body }.
+// object's content, as git's do, so two equal trees share one sha and a
+// re-post of an existing object creates nothing (`written` counts only the
+// objects a call created). A test seeds a history, runs the publisher and
+// reads the tree of ANY commit back - the pull request's "files changed"
+// view, at the tree level. Every call is recorded as { method, path, body }.
 function fakeGitHub() {
   const blobs = new Map();
   const trees = new Map();
   const commits = new Map();
   const refs = new Map();
   const record = [];
+  const written = { blobs: 0, trees: 0, commits: 0 };
   const objectSha = (kind, text) => createHash("sha1").update(`${kind}\0${text}`).digest("hex");
   const commitSha = (tree, parents) => objectSha("commit", `${tree}\n${parents.join("\n")}`);
-  const putBlob = (content) => {
+  // putBlob / putTree - content-addressed stores; `count` says whether a new
+  // object counts as written by the run (seeding does not).
+  const putBlob = (content, count = true) => {
     const sha = objectSha("blob", content);
-    blobs.set(sha, content);
+    if (blobs.has(sha) === false) {
+      blobs.set(sha, content);
+      if (count) written.blobs += 1;
+    }
     return sha;
   };
-  const putTree = (entries) => {
+  const putTree = (entries, count = true) => {
     const sorted = [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     const sha = objectSha("tree", sorted.map(([path, blob]) => `${path} ${blob}`).join("\n"));
-    trees.set(sha, new Map(sorted));
+    if (trees.has(sha) === false) {
+      trees.set(sha, new Map(sorted));
+      if (count) written.trees += 1;
+    }
     return sha;
   };
   // contentsAt - a commit's full tree as path -> content (null for an
@@ -409,7 +393,10 @@ function fakeGitHub() {
     if (method === "POST" && path === "/git/commits") {
       if (trees.has(body.tree) === false || body.parents.some((sha) => commits.has(sha) === false)) return reply(422, { message: "Validation Failed" });
       const sha = commitSha(body.tree, body.parents);
-      commits.set(sha, { tree: body.tree, parents: body.parents });
+      if (commits.has(sha) === false) {
+        commits.set(sha, { tree: body.tree, parents: body.parents });
+        written.commits += 1;
+      }
       return reply(201, { sha });
     }
     if (method === "POST" && path === "/git/refs") {
@@ -433,12 +420,13 @@ function fakeGitHub() {
     record,
     commits,
     refs,
+    written,
     contentsAt,
     reaches,
     // seed - one commit over a full path -> content map, on the given
     // parents; answers the commit's sha.
     seed: (files, parents = []) => {
-      const tree = putTree(Object.entries(files).map(([path, content]) => [path, putBlob(content)]));
+      const tree = putTree(Object.entries(files).map(([path, content]) => [path, putBlob(content, false)]), false);
       const sha = commitSha(tree, parents);
       commits.set(sha, { tree, parents });
       return sha;
@@ -459,143 +447,222 @@ const MOVED_MAIN = { "package.json": PACKAGE("1.2.3"), "CHANGELOG.md": CHANGELOG
 const RELEASE = { "package.json": PACKAGE("1.3.0"), "CHANGELOG.md": CHANGELOG("## [1.3.0] - 2026-12-21\n\n### Fixed\n\n- a rider (#8)\n") };
 const EARLIER_RELEASE = { "package.json": PACKAGE("1.3.0"), "CHANGELOG.md": CHANGELOG("## [1.3.0] - 2026-12-21\n") };
 const RELEASE_FILES = Object.entries(RELEASE).map(([path, content]) => ({ path, content }));
-const STALE_TIP = (gh, { olderMain }) => gh.seed({ ...OLDER_MAIN, ...EARLIER_RELEASE }, [olderMain]);
+const HAND_EDIT = "export const app = 3 // a hand edit\n";
 
-// refresh - the fake seeded with the older main and a `main` (MOVED_MAIN
+// The existing tips, built on a fake and its two main shas.
+// STALE_TIP - the branch as this publisher's create arm cut it, before main
+// moved.
+const STALE_TIP = (gh, { olderMain }) => gh.seed({ ...OLDER_MAIN, ...EARLIER_RELEASE }, [olderMain]);
+// PRE_FIX_REFRESH - what the pre-fix publisher wrote on a refresh against
+// the CURRENT main: the stale tip as the first parent, the base as the
+// second, and the stale tip's tree under the release files. Its ancestry
+// looks current; its tree is the older main's.
+const PRE_FIX_REFRESH = (gh, { olderMain, main }) => gh.seed({ ...OLDER_MAIN, ...RELEASE }, [STALE_TIP(gh, { olderMain }), main]);
+// HAND_EDIT_ON_BASE / HAND_EDIT_PAST_TIP - a change outside the release
+// files that only the release branch carries: on a commit parented on the
+// base itself, and on a commit past a tip this publisher wrote.
+const HAND_EDIT_ON_BASE = (gh, { main }) => gh.seed({ ...MOVED_MAIN, ...RELEASE, "src/app.mjs": HAND_EDIT }, [main]);
+const HAND_EDIT_PAST_TIP = (gh, { main }) => gh.seed({ ...MOVED_MAIN, ...RELEASE, "src/app.mjs": HAND_EDIT }, [gh.seed({ ...MOVED_MAIN, ...RELEASE }, [main])]);
+
+// scenario - the fake seeded with the older main and a `main` (MOVED_MAIN
 // unless `mainFiles` says otherwise), the release branch ref at `tip` (a sha
 // or a function of the fake and the two main shas; null leaves the branch
-// absent), then one publisher run for RELEASE_FILES against that main.
-// `before` is the branch's tip before the run.
-async function refresh({ mainFiles = MOVED_MAIN, tip }) {
+// absent). `before` is the branch's tip before the run; `run` is one
+// publisher call for RELEASE_FILES against that main.
+function scenario({ mainFiles = MOVED_MAIN, tip }) {
   const gh = fakeGitHub();
   const olderMain = gh.seed(OLDER_MAIN);
   const main = gh.seed(mainFiles, [olderMain]);
   if (tip !== null) gh.refs.set(BRANCH, typeof tip === "function" ? tip(gh, { olderMain, main }) : tip);
   const before = gh.refs.get(BRANCH) ?? null;
-  const result = await publishReleaseBranch({ repo: "o/r", branch: BRANCH, baseSha: main, message: "chore(release): v1.3.0", files: RELEASE_FILES, token: "t", fetchImpl: gh.fetchImpl });
-  return { gh, olderMain, main, before, result };
+  const run = () => publishReleaseBranch({ repo: "o/r", branch: BRANCH, baseSha: main, message: "chore(release): v1.3.0", files: RELEASE_FILES, token: "t", fetchImpl: gh.fetchImpl });
+  return { gh, olderMain, main, before, run };
+}
+
+// touchedPaths - the paths whose content differs (or exists on one side
+// only) between two commits' trees: compare(shaA, shaB).
+function touchedPaths(gh, shaA, shaB) {
+  const before = gh.contentsAt(shaA);
+  const after = gh.contentsAt(shaB);
+  return [...new Set([...before.keys(), ...after.keys()])].filter((path) => before.get(path) !== after.get(path)).sort();
 }
 
 // assertReleaseDiffOnly - the property, at the tree level: the base tip is
-// the refreshed head or one of its ancestors (so the pull request's
-// three-dot diff is the two-dot diff below), that diff names no path
-// outside the release files, and every release file carries exactly the
-// given content at the head.
+// the head or one of its ancestors (so the pull request's three-dot diff is
+// the two-dot diff below), that diff names no path outside the release
+// files, and every release file carries exactly the given content at the
+// head.
 function assertReleaseDiffOnly(gh, main, head, what) {
   assert.ok(gh.reaches(head, main), `${what}: the base tip must be the head or one of its ancestors`);
-  const before = gh.contentsAt(main);
-  const after = gh.contentsAt(head);
-  const touched = [...new Set([...before.keys(), ...after.keys()])].filter((path) => before.get(path) !== after.get(path)).sort();
+  const touched = touchedPaths(gh, main, head);
   const foreign = touched.filter((path) => RELEASE_FILES.every((file) => file.path !== path));
   assert.deepEqual(foreign, [], `${what}: compare(base, head) must touch only the release files; touched: ${touched.join(", ") || "(nothing)"}`);
-  for (const { path, content } of RELEASE_FILES) assert.equal(after.get(path), content, `${what}: ${path} must carry the release content at the head`);
+  const headFiles = gh.contentsAt(head);
+  for (const { path, content } of RELEASE_FILES) assert.equal(headFiles.get(path), content, `${what}: ${path} must carry the release content at the head`);
 }
 
-// inGit - the fake's commit graph written into a scratch git repository:
+// scratchGit - ONE throwaway git repository for this file (removed with the
+// other scratch directories) that materializes the fake's commit graphs:
 // each blob through hash-object, each commit's full tree through the index
-// and write-tree, each commit through commit-tree on one fixed identity and
-// date. Answers a git runner and the fake sha -> real sha writer, so git
-// itself computes the ancestry, the merge and the diff.
-function inGit(gh) {
-  const dir = makeTempDir("release-branch-graph");
-  const identity = { GIT_AUTHOR_NAME: "release-kit test", GIT_AUTHOR_EMAIL: "release-kit@test.invalid", GIT_COMMITTER_NAME: "release-kit test", GIT_COMMITTER_EMAIL: "release-kit@test.invalid" };
-  const env = { ...process.env, ...identity, GIT_AUTHOR_DATE: "1770000000 +0000", GIT_COMMITTER_DATE: "1770000000 +0000" };
-  const git = (args, input) => {
-    const run = spawnSync("git", args, { cwd: dir, encoding: "utf8", input, env });
-    assert.equal(run.error, undefined, `git ${args[0]} could not start: ${run.error?.message ?? ""}`);
-    return run;
-  };
-  git(["init", "--quiet"]);
+// and write-tree, each commit through commit-tree - so git itself computes
+// the ancestry, the diff and the merge. The environment is the minimal
+// hermetic one the repository's hook tests use: no inherited GIT_* control
+// variable can redirect a write into another repository, and no global or
+// system config (a commit.gpgsign, for one) reaches the throwaway commits.
+let scratch = null;
+function scratchGit() {
+  scratch ??= (() => {
+    const dir = makeTempDir("release-branch-graph");
+    const env = {
+      PATH: process.env.PATH,
+      HOME: dir,
+      GIT_CONFIG_GLOBAL: devNull,
+      GIT_CONFIG_SYSTEM: devNull,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "release-kit test",
+      GIT_AUTHOR_EMAIL: "release-kit@test.invalid",
+      GIT_AUTHOR_DATE: "1770000000 +0000",
+      GIT_COMMITTER_NAME: "release-kit test",
+      GIT_COMMITTER_EMAIL: "release-kit@test.invalid",
+      GIT_COMMITTER_DATE: "1770000000 +0000",
+    };
+    const run = (args, input) => {
+      const result = spawnSync("git", args, { cwd: dir, encoding: "utf8", input, env });
+      assert.equal(result.error, undefined, `git ${args[0]} could not start: ${result.error?.message ?? ""}`);
+      return result;
+    };
+    // must - a helper call that has to succeed: its exit status is the
+    // assertion, with the command and stderr in the message.
+    const must = (args, input) => {
+      const result = run(args, input);
+      assert.equal(result.status, 0, `git ${args.join(" ")} failed (${result.status}): ${result.stderr}`);
+      return result.stdout.trim();
+    };
+    must(["init", "--quiet"]);
+    return { run, must };
+  })();
+  return scratch;
+}
+
+// assertGitAgrees - the same graph in real git: the base tip is an ancestor
+// of the head (so the pull request's three-dot diff IS the two-dot diff the
+// fake computed), git's three-dot diff names exactly the paths the fake
+// found touched, and merging the head into the base yields the head's own
+// tree (what a squash merge lands).
+function assertGitAgrees(gh, main, head, what) {
+  const { run, must } = scratchGit();
   const real = new Map();
-  // The commit's own tree is written BEFORE the walk descends into its
-  // parents: each commit rebuilds the index from scratch, so the index must
-  // hold exactly this commit's entries at write-tree time.
+  // Each commit rebuilds the index from scratch, so its own tree is written
+  // BEFORE the walk descends into its parents; the ls-tree read-back guards
+  // that the repository holds exactly the fake commit's paths.
   const write = (sha) => {
     if (real.has(sha)) return real.get(sha);
-    git(["read-tree", "--empty"]);
-    const entries = [...gh.contentsAt(sha)].map(([path, content]) => `100644 ${git(["hash-object", "-w", "--stdin"], content).stdout.trim()}\t${path}\n`).join("");
-    git(["update-index", "--index-info"], entries);
-    const tree = git(["write-tree"]).stdout.trim();
-    assert.deepEqual(git(["ls-tree", "-r", "--name-only", tree]).stdout.split("\n").filter(Boolean).sort(), [...gh.contentsAt(sha).keys()].sort(), "the scratch repository's tree lists exactly the fake commit's paths");
+    must(["read-tree", "--empty"]);
+    const entries = [...gh.contentsAt(sha)].map(([path, content]) => `100644 ${must(["hash-object", "-w", "--stdin"], content)}\t${path}\n`).join("");
+    must(["update-index", "--index-info"], entries);
+    const tree = must(["write-tree"]);
+    assert.deepEqual(must(["ls-tree", "-r", "--name-only", tree]).split("\n").filter(Boolean).sort(), [...gh.contentsAt(sha).keys()].sort(), `${what}: the scratch repository's tree lists exactly the fake commit's paths`);
     const parents = gh.commits.get(sha).parents.map(write);
-    const commit = git(["commit-tree", tree, ...parents.flatMap((parent) => ["-p", parent]), "-m", "release-kit test graph"]);
-    real.set(sha, commit.stdout.trim());
-    return commit.stdout.trim();
+    const commit = must(["commit-tree", tree, ...parents.flatMap((parent) => ["-p", parent]), "-m", "release-kit test graph"]);
+    real.set(sha, commit);
+    return commit;
   };
-  return { git, write };
+  const base = write(main);
+  const tip = write(head);
+  const ancestor = run(["merge-base", "--is-ancestor", base, tip]);
+  assert.equal(ancestor.status, 0, `${what}: the base tip must be an ancestor of the head: ${ancestor.stderr}`);
+  // --no-renames keeps the name list equal to the per-path difference:
+  // a deleted file and an added file that share a blob are never paired
+  // into one name.
+  const names = must(["diff", "--no-renames", "--name-only", `${base}...${tip}`]).split("\n").filter(Boolean).sort();
+  assert.deepEqual(names, touchedPaths(gh, main, head), `${what}: git's diff base...head must name exactly the paths the fake found touched`);
+  const merged = run(["merge-tree", "--write-tree", base, tip]);
+  assert.equal(merged.status, 0, `${what}: git merge-tree must merge cleanly: ${merged.stderr}`);
+  assert.equal(merged.stdout.split("\n")[0].trim(), must(["rev-parse", `${tip}^{tree}`]), `${what}: merging the head into the base yields the head's own tree (what a squash merge lands)`);
 }
 
 describe("the release pull request's diff equals only the release files (tree level, for any existing release tip)", () => {
   it("builds the refreshed commit's tree from MAIN's tip - the base tree plus exactly the release files - never from the stale tip", async () => {
-    const { gh, main, before, result } = await refresh({ tip: STALE_TIP });
+    const { gh, main, before, run } = scenario({ tip: STALE_TIP });
+    const result = await run();
     assert.equal(result.action, "updated");
     const expected = Object.entries({ ...MOVED_MAIN, ...RELEASE }).sort(([a], [b]) => (a < b ? -1 : 1));
     assert.deepEqual([...gh.contentsAt(result.commitSha)].sort(([a], [b]) => (a < b ? -1 : 1)), expected, "the refreshed tree is main's tip tree with the release files laid over it");
     const treeCreate = gh.record.find((call) => call.method === "POST" && call.path === "/git/trees");
     assert.equal(treeCreate.body.base_tree, gh.commits.get(main).tree, "the tree POST grows from the BASE commit's tree");
     assert.notEqual(treeCreate.body.base_tree, gh.commits.get(before).tree, "never from the stale release tip's tree");
+    assertReleaseDiffOnly(gh, main, result.commitSha, "a stale tip");
+    assertGitAgrees(gh, main, result.commitSha, "a stale tip");
   });
 
-  const existingTips = [
-    { name: "a tip cut from the older main (a stale tree, the earlier release files)", tip: STALE_TIP, action: "updated" },
-    { name: "the base tip itself", tip: (gh, { main }) => main, action: "updated" },
-    { name: "a tip that already carries exactly the release files but was cut from the older main", tip: (gh, { olderMain }) => gh.seed({ ...OLDER_MAIN, ...RELEASE }, [olderMain]), action: "updated" },
+  it("decides the noop by CONTENT: the pre-fix publisher's stale refresh (the base among its parents) is refreshed, onto the base's tree plus exactly the release files", async () => {
+    const { gh, main, before, run } = scenario({ tip: PRE_FIX_REFRESH });
+    const result = await run();
+    assert.equal(result.action, "updated", "ancestry that looks current must not keep a stale tree in place");
+    const expected = Object.entries({ ...MOVED_MAIN, ...RELEASE }).sort(([a], [b]) => (a < b ? -1 : 1));
+    assert.deepEqual([...gh.contentsAt(result.commitSha)].sort(([a], [b]) => (a < b ? -1 : 1)), expected, "the refreshed tree is the base tip's tree with the release files laid over it");
+    assert.deepEqual(gh.commits.get(result.commitSha).parents, [before, main], "the old tip stays the first parent: a fast-forward, never a force move");
+    assertReleaseDiffOnly(gh, main, result.commitSha, "the pre-fix publisher's stale refresh");
+    assertGitAgrees(gh, main, result.commitSha, "the pre-fix publisher's stale refresh");
+  });
+
+  it("carries no hand edit forward: a change outside the release files that only the release tip carried is gone from the refreshed head (it stays in the branch's history)", async () => {
+    const { gh, before, run } = scenario({ tip: HAND_EDIT_ON_BASE });
+    assert.equal(gh.contentsAt(before).get("src/app.mjs"), HAND_EDIT, "the tip carries the hand edit");
+    const result = await run();
+    assert.equal(result.action, "updated", "a tip whose release files are current but whose tree is not is refreshed");
+    assert.equal(gh.contentsAt(result.commitSha).get("src/app.mjs"), MOVED_MAIN["src/app.mjs"], "the refreshed head carries main's file, not the hand edit");
+    assert.ok(gh.reaches(result.commitSha, before), "the hand commit stays an ancestor of the refreshed head");
+  });
+
+  const cases = [
+    { name: "a tip cut from the older main (a stale tree, the earlier release files)", tip: STALE_TIP, outcome: "updated" },
+    { name: "the base tip itself", tip: (gh, { main }) => main, outcome: "updated" },
+    { name: "a tip that already carries exactly the release files but was cut from the older main", tip: (gh, { olderMain }) => gh.seed({ ...OLDER_MAIN, ...RELEASE }, [olderMain]), outcome: "updated" },
+    { name: "the pre-fix publisher's refresh against the current base (the base among its parents, the older main's tree under the release files)", tip: PRE_FIX_REFRESH, outcome: "updated" },
+    { name: "a hand commit on the base itself carrying a change outside the release files", tip: HAND_EDIT_ON_BASE, outcome: "updated" },
+    { name: "a hand commit on top of a correct tip (the base is a grandparent, not a parent)", tip: HAND_EDIT_PAST_TIP, outcome: "updated" },
     {
-      name: "a hand commit on top of a correct tip (the base is a grandparent, not a parent)",
-      tip: (gh, { main }) => {
-        const created = gh.seed({ ...MOVED_MAIN, ...RELEASE }, [main]);
-        return gh.seed({ ...MOVED_MAIN, ...RELEASE, "src/app.mjs": "export const app = 3 // a hand edit\n" }, [created]);
-      },
-      action: "updated",
+      name: "a stale tip, when the release files already equal the base's contents",
+      mainFiles: { ...MOVED_MAIN, ...RELEASE },
+      tip: (gh, { olderMain }) => gh.seed({ ...OLDER_MAIN, ...RELEASE }, [olderMain]),
+      outcome: "updated",
     },
-    { name: "a tip this publisher created at the current base, carrying the release files", tip: (gh, { main }) => gh.seed({ ...MOVED_MAIN, ...RELEASE }, [main]), action: "noop" },
+    { name: "absent (the create arm)", tip: null, outcome: "created" },
+    { name: "a tip this publisher created at the current base, carrying the release files", tip: (gh, { main }) => gh.seed({ ...MOVED_MAIN, ...RELEASE }, [main]), outcome: "noop" },
     {
       name: "a tip this publisher refreshed against the current base, carrying the release files",
       tip: (gh, { olderMain, main }) => gh.seed({ ...MOVED_MAIN, ...RELEASE }, [STALE_TIP(gh, { olderMain }), main]),
-      action: "noop",
+      outcome: "noop",
     },
-    {
-      name: "the base tip itself, when the release files already equal the base's contents",
-      mainFiles: { ...MOVED_MAIN, ...RELEASE },
-      tip: (gh, { main }) => main,
-      action: "noop",
-    },
+    { name: "the base tip itself, when the release files already equal the base's contents", mainFiles: { ...MOVED_MAIN, ...RELEASE }, tip: (gh, { main }) => main, outcome: "noop" },
+    { name: "absent, when the release files already equal the base's contents", mainFiles: { ...MOVED_MAIN, ...RELEASE }, tip: null, outcome: "nothing-to-release" },
   ];
-  for (const { name, tip, action, mainFiles } of existingTips) {
+  for (const { name, tip, outcome, mainFiles } of cases) {
     it(`keeps the property when the existing release tip is ${name}`, async () => {
-      const { gh, main, before, result } = await refresh({ mainFiles, tip });
-      assert.equal(result.action, action, `${name}: the answered action`);
-      if (action === "noop") {
+      const { gh, main, before, run } = scenario({ mainFiles, tip });
+      if (outcome === "nothing-to-release") {
+        await assert.rejects(run(), (error) => {
+          assert.ok(error instanceof ReleaseBranchError);
+          assert.match(error.message, /^release-branch nothing-to-release: /);
+          return true;
+        });
+        assert.ok(gh.record.every((call) => call.method === "GET"), `${name}: the refusal fires before any write`);
+        return;
+      }
+      const result = await run();
+      assert.equal(result.action, outcome, `${name}: the answered action`);
+      if (outcome === "noop") {
         assert.equal(result.commitSha, before, `${name}: the tip stays`);
-        assert.ok(gh.record.every((call) => call.method === "GET"), `${name}: a noop writes nothing`);
+        assert.equal(gh.refs.get(BRANCH), before, `${name}: the ref is not written`);
+        assert.deepEqual(gh.written, { blobs: 0, trees: 0, commits: 0 }, `${name}: the noop leaves nothing new behind - the blobs and the tree it builds are the tip's own objects`);
       } else {
-        assert.equal(gh.refs.get(BRANCH), result.commitSha, `${name}: the branch ref moves to the answered commit`);
-        assert.deepEqual(gh.commits.get(result.commitSha).parents, before === main ? [main] : [before, main], `${name}: the refreshed commit's parents are the tip, then the base`);
+        assert.equal(gh.refs.get(BRANCH), result.commitSha, `${name}: the branch ref names the answered commit`);
+        const expected = outcome === "created" || before === main ? [main] : [before, main];
+        assert.deepEqual(gh.commits.get(result.commitSha).parents, expected, `${name}: the parents are the tip, then the base`);
       }
       assertReleaseDiffOnly(gh, main, result.commitSha, name);
+      if (outcome !== "noop") assertGitAgrees(gh, main, result.commitSha, name);
     });
   }
-
-  it("refreshes a stale tip onto the base's OWN tree when the release files already equal the base's contents (the pull request goes empty)", async () => {
-    const { gh, olderMain, main, result } = await refresh({ mainFiles: { ...MOVED_MAIN, ...RELEASE }, tip: (gh, { olderMain }) => gh.seed({ ...OLDER_MAIN, ...RELEASE }, [olderMain]) });
-    assert.equal(result.action, "updated", "a stale tip is refreshed even with no content difference against the base");
-    assert.equal(gh.commits.get(result.commitSha).tree, gh.commits.get(main).tree, "the refreshed tree IS the base tip's tree");
-    assertReleaseDiffOnly(gh, main, result.commitSha, "the release files equal the base's contents");
-  });
-
-  it("is confirmed by git itself: base is an ancestor of the refreshed head, the three-dot diff names only the release files, and the merge into the base is the head's own tree", async () => {
-    const { gh, main, result } = await refresh({ tip: STALE_TIP });
-    const { git, write } = inGit(gh);
-    const base = write(main);
-    const head = write(result.commitSha);
-    assert.equal(git(["merge-base", "--is-ancestor", base, head]).status, 0, "the base tip is an ancestor of the refreshed head (the pull request's diff measures from it)");
-    assert.deepEqual(
-      git(["diff", "--no-renames", "--name-only", `${base}...${head}`]).stdout.split("\n").filter(Boolean).sort(),
-      RELEASE_FILES.map((file) => file.path).sort(),
-      "git diff base...head names exactly the release files",
-    );
-    const merged = git(["merge-tree", "--write-tree", base, head]);
-    assert.equal(merged.status, 0, `git merge-tree must merge cleanly: ${merged.stderr}`);
-    assert.equal(merged.stdout.split("\n")[0].trim(), git(["rev-parse", `${head}^{tree}`]).stdout.trim(), "merging the refreshed head into the base yields the head's own tree: the squash merge changes exactly the release files");
-  });
 });
