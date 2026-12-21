@@ -14,7 +14,7 @@
 //     and the ref is PATCHed, never force-moved;
 //   - the noop is decided by CONTENT: the run builds the tree it would
 //     commit (the base's tree plus the release files) and answers noop,
-//     creating nothing, only when the existing tip's tree IS that tree. A
+//     creating nothing new, only when the existing tip's tree IS that tree. A
 //     tip whose tree differs - one cut from an older base, one refreshed by
 //     the pre-fix publisher, one extended by hand - is refreshed; ancestry
 //     decides nothing;
@@ -154,9 +154,11 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
     blobShas.push({ path: file.path, mode: "100644", type: "blob", sha: blob.sha })
   }
   const newTree = await call("/git/trees", "tree create", { method: "POST", body: { base_tree: baseTree, tree: blobShas } })
-  // Each refusal below echoes the failing API PATH, never a field of the
-  // answer (the github-api.mjs contract: a response field is neither known
-  // safe nor bounded).
+  // The two no-usable-sha refusals below (the created tree's, the created
+  // commit's) echo the failing API PATH as their input, never a field of
+  // the answer (the github-api.mjs contract: a response field is neither
+  // known safe nor bounded). The signature and race refusals further down
+  // echo the validated branch name instead.
   if (typeof newTree?.sha !== "string" || SHA_PATTERN.test(newTree.sha) === false) {
     throw new ReleaseBranchError("api", "the created tree carries no usable sha", "/git/trees", "check the repository and the token scopes, then re-run")
   }
@@ -179,7 +181,9 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
   // of the refreshed head: that is what makes the pull request's three-dot
   // diff and its squash merge measure from the current base tip instead of
   // from wherever the release branch was cut. A commit parented on the base
-  // alone could only displace the tip with a forced ref move.
+  // alone is no descendant of a tip that is not itself on the base's
+  // history (a release tip never is), so displacing it would need a forced
+  // ref move.
   const parents = existingTipSha === null || existingTipSha === baseSha ? [baseSha] : [existingTipSha, baseSha]
   // With signing on, the commit body carries the identity and the SSH
   // signature over the object text GitHub reconstructs from exactly these
@@ -212,9 +216,12 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
     await call("/git/refs", "branch-ref create", { method: "POST", body: { ref: `refs/heads/${branch}`, sha: newSha } })
     return { action: "created", branch, commitSha: newSha }
   }
-  // force is never set: the update is a fast-forward by construction (the
-  // new commit names the tip as a parent). The re-read below is the
-  // lost-race check the plain push's lease would give.
+  // force is never turned on: the body pins force false, and the update is
+  // a fast-forward by construction (the new commit names the tip as a
+  // parent). A ref that moved before this patch is refused by GitHub as a
+  // non-fast-forward (the typed api refusal); the re-read below catches one
+  // that moved between the patch and the re-read - the lost-race check the
+  // plain push's lease would give.
   await call(`/git/refs/heads/${branch}`, "branch-ref update", { method: "PATCH", body: { sha: newSha, force: false } })
   const reread = await readRef()
   if (reread !== newSha) {
