@@ -7,15 +7,28 @@
 //   - branch absent: one commit on top of the base ref, the branch ref
 //     created at it (nothing to write is the typed nothing-to-release
 //     refusal when the files already equal the base's contents);
-//   - branch present: one commit on top of the remote tip, carrying the base
-//     ref as a second parent (deduplicated when the tip already is the
-//     base) - the update is a fast-forward by construction and the ref is
-//     PATCHed, never force-moved;
+//   - branch present: one commit whose TREE is always the base ref's tree
+//     plus the release files - never the stale tip's tree - and whose
+//     parents are the remote tip, then the base ref (one parent when the
+//     tip already is the base); the update is a fast-forward by construction
+//     and the ref is PATCHed, never force-moved;
+//   - a tip that already carries exactly the given file contents is the
+//     read-only noop of an idempotent re-run ONLY when it was written
+//     against the current base (it is the base itself, or the base is one of
+//     its parents); a tip that carries the files but was cut before the
+//     base moved has a stale tree and is refreshed like any other;
 //   - the ref is re-read after the patch: a tip that no longer points at the
 //     new commit is the typed race refusal (a lost update never passes
-//     silently);
-//   - a tip that already carries exactly the given file contents is the noop
-//     of an idempotent re-run: reads only, nothing is written.
+//     silently).
+//
+// Why the tree comes from the base: a release pull request is diffed from
+// its merge base with the base branch, and its squash merge takes the
+// head's tree. The refreshed commit names the base tip as a parent, so that
+// merge base is the base tip itself - a tree built from the older release
+// tip would show (and merge) every path as the older main had it, reverting
+// whatever reached the base after the release branch was cut. Built from
+// the base tip, the pull request's diff and its squash merge are exactly
+// the release files.
 //
 // Every call rides the injected fetch (the default is global fetch,
 // node >= 20). github.com only (the API base is not configurable; a GitHub
@@ -62,7 +75,8 @@ const checkFiles = (files) => {
 // publishReleaseBranch - the executor. `files` are the release's full file
 // contents; the branch carries them on top of the base's other files.
 // Returns { action: "created" | "updated" | "noop", branch, commitSha }
-// where noop answers the existing tip's sha. `signing` is the OPT-IN
+// where noop answers the existing tip's sha (a tip written against the
+// current base that already carries exactly `files`). `signing` is the OPT-IN
 // signed-commit configuration (scripts/release/commit-signing.mjs): when
 // given, the release commit is signed - the identity and date fix the
 // commit object's bytes, the SSH signature rides the POST's signature
@@ -111,27 +125,63 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
     }
     return tree
   }
+  // isWrittenAgainst - true when the tip commit is one this module wrote
+  // against `base`: the tip is the base itself, or the base is one of the
+  // tip's parents (the create arm and the "tip already is the base" refresh
+  // write one parent, the base; every other refresh writes the tip, then
+  // the base). A commit answer without a parents list cannot be judged and
+  // is the typed refusal.
+  const isWrittenAgainst = async (tipSha, base) => {
+    if (tipSha === base) return true
+    const tip = await call(`/git/commits/${tipSha}`, "tip commit read")
+    if (!Array.isArray(tip?.parents)) {
+      throw new ReleaseBranchError("api", "the tip commit carries no parents list", tipSha, "check the repository and the sha, then re-run")
+    }
+    return tip.parents.some((parent) => parent?.sha === base)
+  }
   const existingTipSha = await readRef()
   // The noop / nothing-to-release checks read only: a re-run that would
   // write identical content writes nothing at all.
   const compareRef = existingTipSha ?? baseSha
   if (await contentsEqualAt(compareRef)) {
-    if (existingTipSha !== null) return { action: "noop", branch, commitSha: existingTipSha }
-    throw new ReleaseBranchError(
-      "nothing-to-release",
-      "the release files already equal the base's contents: there is nothing to release",
-      branch,
-      "the release PR only opens when the release content changes; a caller computing no change must not publish",
-    )
+    if (existingTipSha === null) {
+      throw new ReleaseBranchError(
+        "nothing-to-release",
+        "the release files already equal the base's contents: there is nothing to release",
+        branch,
+        "the release PR only opens when the release content changes; a caller computing no change must not publish",
+      )
+    }
+    // The tip carries the release files. Leaving it in place is right only
+    // when its tree is also the current base's tree plus them, which holds
+    // for every tip THIS publisher writes against the current base: each of
+    // its commits names the base it was built from among its parents and
+    // carries that base's tree plus the release files. A tip cut before the
+    // base moved, or one a hand commit extended past a correct tip (the
+    // base is then a grandparent, not a parent), is refreshed below like
+    // any other stale tip.
+    if (await isWrittenAgainst(existingTipSha, baseSha)) return { action: "noop", branch, commitSha: existingTipSha }
   }
-  const baseForTree = existingTipSha === null ? await commitTreeOf(baseSha, "base commit read") : await commitTreeOf(existingTipSha, "tip commit read")
+  // The tree ALWAYS grows from the base commit's tree, never from the
+  // existing tip's (the header says why). The tip's tree is not even read.
+  const baseTree = await commitTreeOf(baseSha, "base commit read")
   const blobShas = []
   for (const file of files) {
     const blob = await call("/git/blobs", "blob create", { method: "POST", body: { content: file.content, encoding: "utf-8" } })
     blobShas.push({ path: file.path, mode: "100644", type: "blob", sha: blob.sha })
   }
-  const newTree = await call("/git/trees", "tree create", { method: "POST", body: { base_tree: baseForTree, tree: blobShas } })
-  const parents = existingTipSha === null ? [baseSha] : existingTipSha === baseSha ? [existingTipSha] : [existingTipSha, baseSha]
+  const newTree = await call("/git/trees", "tree create", { method: "POST", body: { base_tree: baseTree, tree: blobShas } })
+  // Parents, deliberately: the existing tip FIRST, the base SECOND (just
+  // the base when there is no tip or the tip already is the base). The tip
+  // stays the first parent so the ref update below is a fast-forward by
+  // construction - the ref is never force-moved, and GitHub refuses a
+  // non-fast-forward PATCH. The base is the second parent so the base tip
+  // is an ancestor of the refreshed head: that is what makes the pull
+  // request's three-dot diff and its squash merge measure from the current
+  // base tip instead of from wherever the release branch was cut. A commit
+  // parented on the base alone could only displace the tip with a forced
+  // ref move.
+  const parents = existingTipSha === null || existingTipSha === baseSha ? [baseSha] : [existingTipSha, baseSha]
   // With signing on, the commit body carries the identity and the SSH
   // signature over the object text GitHub reconstructs from exactly these
   // fields (scripts/release/commit-signing.mjs); with signing off, the
@@ -164,8 +214,8 @@ export async function publishReleaseBranch({ repo, branch, baseSha, message, fil
     return { action: "created", branch, commitSha: newSha }
   }
   // force is never set: the update is a fast-forward by construction (the
-  // new commit's parents name the tip). The re-read below is the lost-race
-  // check the plain push's lease would give.
+  // new commit's first parent is the tip). The re-read below is the
+  // lost-race check the plain push's lease would give.
   await call(`/git/refs/heads/${branch}`, "branch-ref update", { method: "PATCH", body: { sha: newSha, force: false } })
   const reread = await readRef()
   if (reread !== newSha) {
