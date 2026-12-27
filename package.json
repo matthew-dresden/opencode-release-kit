@@ -19,7 +19,7 @@
     "prepare": "bash scripts/security/install-hooks.sh"
   },
   "devDependencies": {
-    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/core": "10.2.0",
     "yaml": "2.9.1"
   }
 }
