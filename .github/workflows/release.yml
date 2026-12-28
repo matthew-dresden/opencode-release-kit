@@ -11,7 +11,7 @@
 # but actionlint - the estate's own required check - does not know those
 # context properties yet, and suppressing its findings is never an option.)
 #
-# The two arms of one release:
+# The two push arms of one release:
 #   - release-pr (every push that is NOT a release commit): the conventional
 #     commits since the last release tag rank to the highest bump
 #     (scripts/release/conventional-commit.mjs), the release branch is
@@ -44,10 +44,17 @@
 # stored App credentials with an AWS role assumption; it is a template only -
 # deploying it is an owner-gated step, never this workflow's business.
 #
-# Both arms self-skip off the push event: a caller that also triggers the
+# The push arms self-skip off the push event: a caller that also triggers the
 # workflow on workflow_dispatch (the registry-publish path of the plugin
-# repositories) runs only the caller's own dispatch jobs; the release arms
-# green-skip, they never misread a dispatch payload as a push.
+# repositories) runs only the caller's own dispatch jobs; the push arms
+# green-skip, they never misread a dispatch payload as a push. The third arm
+# (dispatch-release, AzDO #3249) is the reverse: it runs ONLY on the
+# repository_dispatch that the caller's automerge plane emits after a
+# GITHUB_TOKEN-caused Dependabot merge (such a merge fires no push workflow;
+# repository_dispatch is the documented exception). It refreshes the release
+# pull request under the release-custody environment - the dispatch path's
+# App-credential custody, documented on the job - and the tag arm has no
+# dispatch path: a dispatch can never mint a tag.
 name: Release
 
 on:
@@ -271,3 +278,87 @@ jobs:
           RELEASE_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.plan.outputs.tag }}
         run: node scripts/release/github-release.mjs --repo "$RELEASE_REPO" --tag "$RELEASE_TAG" --notes-file "${RUNNER_TEMP}/release-notes.md" --output "${GITHUB_OUTPUT}"
+
+  dispatch-release:
+    # The post-Dependabot-merge release arm (AzDO #3249). The fleet's
+    # automerge plane merges Dependabot pull requests with the repository's
+    # GITHUB_TOKEN, and a GITHUB_TOKEN-caused merge fires no push workflow -
+    # the automerge workflow therefore emits a repository_dispatch, and the
+    # caller's dispatch listener invokes this workflow. The arm reuses the
+    # release-pr arm's machinery (the same plan module, the same
+    # release-pr.mjs refresh, the same least-privilege token mint) with two
+    # deltas: the commit title rides the dispatch payload, and the job runs
+    # under the release-custody environment. The payload is free text from
+    # anyone with write access, so it carries no authority: the title only
+    # ever feeds the plan module's parse, a dispatch is never a release
+    # commit (is-release true makes the arm green-skip), and the tag arm
+    # above has no dispatch path - a dispatch can never mint a tag. The
+    # caller passes the App credentials by name (GitHub's reusable-workflow
+    # contract: a call job cannot declare an environment), and THIS job's
+    # environment declaration is the custody gate: the release-custody
+    # environment's secrets shadow the repository-level pair here, so the
+    # dispatch path's App private key lives only under the environment's
+    # custody (the #269 pattern; the environment itself - protection rules
+    # and SSM-brokered secret values - is owner-provisioned, never this
+    # workflow's business). Until the provisioning lands, the mint fails
+    # closed and the dispatch release is loud, not silent. The signing trio
+    # is deliberately not forwarded: the automerge plane is unsigned by
+    # contract, and the push arms keep the opt-in signed path.
+    if: github.event_name == 'repository_dispatch'
+    environment: release-custody
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the release kit at the caller-pinned sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: matthew-dresden/opencode-release-kit
+          ref: ${{ inputs.kit-ref }}
+          persist-credentials: false
+
+      - name: Plan (a dispatch payload is never a release commit)
+        id: plan
+        shell: bash
+        env:
+          COMMIT_TITLE: ${{ github.event.client_payload.commit-title }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+        run: node scripts/release/release-commit.mjs --title "$COMMIT_TITLE" --tag-prefix "$TAG_PREFIX" --output "${GITHUB_OUTPUT}"
+
+      - name: Mint the release bot's App token (contents write, pull requests write)
+        id: release-token
+        if: steps.plan.outputs.is-release != 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.plan.outputs.is-release != 'true'
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Open (or refresh) the release pull request
+        id: release-pr
+        if: steps.plan.outputs.is-release != 'true'
+        shell: bash
+        env:
+          RELEASE_KIT_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          COMMIT_TITLE: ${{ github.event.client_payload.commit-title }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+          BASE_BRANCH: ${{ inputs.base-branch }}
+        run: |
+          set -euo pipefail
+          node scripts/release/release-pr.mjs \
+            --repo "$RELEASE_REPO" \
+            --title "$COMMIT_TITLE" \
+            --tag-prefix "$TAG_PREFIX" \
+            --branch-prefix "$BRANCH_PREFIX" \
+            --base-branch "$BASE_BRANCH" \
+            --date "$(date -u +%F)" \
+            --output "${GITHUB_OUTPUT}"

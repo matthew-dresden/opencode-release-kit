@@ -62,6 +62,42 @@ jobs:
       app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
 ```
 
+### The post-Dependabot-merge dispatch path
+
+The push arms answer push events only, so a merge made with the repository's
+`GITHUB_TOKEN` (the Dependabot auto-merge plane's merges) fires nothing: a
+`GITHUB_TOKEN`-caused event never starts a run, with the documented
+`repository_dispatch` and `workflow_dispatch` exceptions. The fleet wiring for
+that path is a per-repo dispatch listener that invokes this workflow on the
+`release-merge` dispatch the automerge plane emits after a Dependabot pull
+request lands - a gate job validates the payload, and the call job pins the
+kit and restates the pin as `kit-ref` exactly like the push caller above. The
+dispatch arm (`dispatch-release`) runs only on `repository_dispatch`, under
+the `release-custody` environment: the caller passes the App credentials by
+name (a reusable-workflow call job cannot declare an environment - GitHub's
+documented reusable-workflow contract), and the environment-declared job
+resolves the environment's secrets, which shadow the repository-level pair.
+That is the dispatch path's App-credential custody (the #269 pattern): the
+environment's protection rules and its SSM-brokered secret values are
+owner-provisioned, and until the provisioning lands the mint fails closed and
+the dispatch release is loud, not silent. The payload is free text from
+anyone with write access, so it carries no authority: the dispatch arm's
+title feeds parses only - the plan module's release-commit parse (a dispatch
+is never a release commit; `is-release` true green-skips the arm) and
+`release-pr.mjs`'s `--title` re-parse (the gate runs twice by design - the
+plan step gates the job and the orchestrator re-parses to refuse a
+double-release - and a title that is not a conventional-commit subject is
+the typed head-subject refusal, never a write) - and the tag arm has no
+dispatch path, so a dispatch can never mint a tag. The signing surface is
+not forwarded on the dispatch path: the automerge plane is unsigned by
+contract. One rollout-time prerequisite lives outside this repository's
+files: the listener's `repository_dispatch` trigger is a privileged trigger
+under the estate's workflow policy (denied by default, and the
+`PRIVILEGED_TRIGGER_ALLOWLIST` grows only through an owner-approved,
+reviewed change), so each fleet repo adopting the listener carries an
+owner-approved allowlist entry in its adopted workflow policy at rollout -
+the same check that rides every caller's adopted policy.
+
 ## The verdict gate
 
 `actions/verdict-gate/` encodes the merge discipline the kit repos run under (CONTRIBUTING.md, "Verdict panel"): green CI alone never merges. The gate passes only when BOTH hold:
@@ -133,14 +169,14 @@ Every refusal across the three surfaces is one typed line in the house format `<
 
 ## The release workflow
 
-The pipeline above is wired end to end by **`.github/workflows/release.yml`**, the reusable App-bot release workflow (AzDO #3133). A caller repository wires it to its default branch's push and pins it by this repository's commit SHA; the workflow executes as the caller, and the caller must restate that same SHA as the required `kit-ref` input so the checked-out release scripts match the workflow the caller invoked. The duplication is deliberate and its guard is a caller-wiring requirement: actionlint - the estate's required check - does not yet know the `job.workflow_*` self-identity context properties that would remove it (suppressing its findings is never an option), so every caller must ship a shape test that refuses any head where the `uses:` pin and the `kit-ref` input disagree (a Dependabot bump that skips the input then fails loud instead of skewing trusted kit code). The two arms of one release:
+The pipeline above is wired end to end by **`.github/workflows/release.yml`**, the reusable App-bot release workflow (AzDO #3133). A caller repository wires it to its default branch's push and pins it by this repository's commit SHA; the workflow executes as the caller, and the caller must restate that same SHA as the required `kit-ref` input so the checked-out release scripts match the workflow the caller invoked. The duplication is deliberate and its guard is a caller-wiring requirement: actionlint - the estate's required check - does not yet know the `job.workflow_*` self-identity context properties that would remove it (suppressing its findings is never an option), so every caller must ship a shape test that refuses any head where the `uses:` pin and the `kit-ref` input disagree (a Dependabot bump that skips the input then fails loud instead of skewing trusted kit code). The two push arms of one release:
 
 - **`release-pr`** (every push that is not a release commit): the conventional commits since the last release tag rank to the highest bump (a fix merged after a feat does not pull the release down), the release branch is published (`scripts/release/release-branch.mjs`: created once at the base, then refreshed - fast-forwarded by construction, never force-moved; a ref that moved under the update is a typed refusal - the 422 of the PATCH GitHub refuses as a non-fast-forward, or the race refusal when the re-read after the patch differs) and the release PR opens with the bumped `package.json` and the house changelog block. Whatever the existing release tip is, every commit the publisher writes carries the tree of the base tip plus the release files, with the previous tip and the base as parents (the base alone when the branch is created or the tip already is the base), so the release PR's diff is exactly the release files and its squash merge changes exactly the release files (it takes the head's tree outright while the base tip is still the merge base) - never a revert of what reached the base after the branch was cut. A refresh carries forward nothing but the release files: a change carried only by the release tip (a hand edit on the bot-owned branch) stays in the branch's history and leaves the PR's diff. An existing tip is left in place (the noop of a re-run) only when its tree is exactly the tree the publisher would build for the current base - the base tip's tree plus the release files; any other tip - one whose tree differs, for example one cut before the base moved, refreshed by an older kit, or hand-edited - is refreshed. A range with no commits opens nothing. The arm's commits are unsigned unless the caller opts in through the workflow's forwarded signing environments - the `RELEASE_COMMIT_SIGNING` flag and identity as `with:` inputs, the `RELEASE_SSH_SIGNING_KEY` key as a `secrets:` entry ([the signed-release-commits capability](#the-signed-release-commits-capability-opt-in)).
 - **`tag-release`** (only the release commit's own push, the release PR's squash merge): the immutable tag is created at the pushed commit, the previous release tag is resolved (null on the first release - the notes then list every merged pull request), the notes are generated from the merged pull requests, and the GitHub release is published.
 
-Secrets: the workflow holds none of its own. The caller passes its existing GitHub App credentials (`app-id`, `app-private-key`) as named workflow-call secrets - never `secrets: inherit` - plus the optional `RELEASE_SSH_SIGNING_KEY` of the opt-in signed-release-commit capability (the same rule: a caller-populated named secret, forwarded into the release-PR step's environment only); each arm mints the App token at runtime with the least scopes it needs (`contents: write` for the tag arm, plus `pull-requests: write` for the PR arm). The job token stays read-only (`permissions: {}` at the top, `contents: read` per job); every write rides the App token. The release scripts check out no caller code: the release PR is built through the REST API, so no pull-request-controlled tree is ever executed. Both arms self-skip off the `push` event, so a caller that also triggers the workflow on `workflow_dispatch` (the registry-publish path) runs only its own dispatch jobs.
+Secrets: the workflow holds none of its own. The caller passes its existing GitHub App credentials (`app-id`, `app-private-key`) as named workflow-call secrets - never `secrets: inherit` - plus the optional `RELEASE_SSH_SIGNING_KEY` of the opt-in signed-release-commit capability (the same rule: a caller-populated named secret, forwarded into the release-PR step's environment only); each arm mints the App token at runtime with the least scopes it needs (`contents: write` for the tag arm, plus `pull-requests: write` for the PR and dispatch arms). The job token stays read-only (`permissions: {}` at the top, `contents: read` per job); every write rides the App token. The release scripts check out no caller code: the release PR is built through the REST API, so no pull-request-controlled tree is ever executed. The push arms self-skip off the `push` event, so a caller that also triggers the workflow on `workflow_dispatch` (the registry-publish path) runs only its own dispatch jobs. The third arm (`dispatch-release`, AzDO #3249) is the reverse: it runs only on the `repository_dispatch` the caller's automerge plane emits after a GITHUB_TOKEN-caused Dependabot merge, under the `release-custody` environment - and the tag arm has no dispatch path, so a dispatch can never mint a tag (see [the post-Dependabot-merge dispatch path](#the-post-dependabot-merge-dispatch-path)).
 
-The release-commit parse both arms read lives in `scripts/release/release-commit.mjs` (`chore(release): vX.Y.Z`, with or without the squash `(#N)` suffix), and the previous-tag resolution in `scripts/release/previous-release-tag.mjs`. Every module above is tested through injected fetches; no test reaches the network. The OIDC-to-SSM alternative (`infra/oidc-github-app-ssm.yaml`) replaces the stored App credentials with a role assumption; it is a template only - deploying it is an owner-gated step.
+The release-commit parse every arm reads lives in `scripts/release/release-commit.mjs` (`chore(release): vX.Y.Z`, with or without the squash `(#N)` suffix), and the previous-tag resolution in `scripts/release/previous-release-tag.mjs`. Every module above is tested through injected fetches; no test reaches the network. The OIDC-to-SSM alternative (`infra/oidc-github-app-ssm.yaml`) replaces the stored App credentials with a role assumption; it is a template only - deploying it is an owner-gated step.
 
 **Caller wiring requirements** (the tag arm acts on any push to the base branch whose commit subject parses as a release commit, so the caller's branch settings are part of the security boundary): the caller must protect its base branch (pull requests required, for the release bot and humans alike) and apply tag-protection rulesets matching its release-tag grammar, so a direct push of a release commit cannot trigger the tag arm outside the reviewed release-PR path; it must ship the shape test pinning the `uses:` pin and the `kit-ref` input together; and it passes its existing App credentials as the named secrets - the kit's workflow holds none of its own.
 
