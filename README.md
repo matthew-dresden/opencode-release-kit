@@ -62,6 +62,31 @@ jobs:
       app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
 ```
 
+### The post-Dependabot-merge dispatch path
+
+The push arms answer push events only, so a merge made with the repository's
+`GITHUB_TOKEN` (the Dependabot auto-merge plane's merges) fires nothing: a
+`GITHUB_TOKEN`-caused event never starts a run, with the documented
+`repository_dispatch` and `workflow_dispatch` exceptions. The fleet wiring for
+that path is a per-repo dispatch listener that invokes this workflow on the
+`release-merge` dispatch the automerge plane emits after a Dependabot pull
+request lands - a gate job validates the payload, and the call job pins the
+kit and restates the pin as `kit-ref` exactly like the push caller above. The
+dispatch arm (`dispatch-release`) runs only on `repository_dispatch`, under
+the `release-custody` environment: the caller passes the App credentials by
+name (a reusable-workflow call job cannot declare an environment - GitHub's
+documented reusable-workflow contract), and the environment-declared job
+resolves the environment's secrets, which shadow the repository-level pair.
+That is the dispatch path's App-credential custody (the #269 pattern): the
+environment's protection rules and its SSM-brokered secret values are
+owner-provisioned, and until the provisioning lands the mint fails closed and
+the dispatch release is loud, not silent. The payload is free text from
+anyone with write access, so it carries no authority: the dispatch arm's
+title only feeds the release-commit parse as a non-release title, and the tag
+arm has no dispatch path - a dispatch can never mint a tag. The signing
+surface is not forwarded on the dispatch path: the automerge plane is
+unsigned by contract.
+
 ## The verdict gate
 
 `actions/verdict-gate/` encodes the merge discipline the kit repos run under (CONTRIBUTING.md, "Verdict panel"): green CI alone never merges. The gate passes only when BOTH hold:
