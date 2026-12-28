@@ -81,10 +81,19 @@ describe("the release workflow (the reusable App-bot release flow)", () => {
     }
   });
 
-  it("runs both jobs on push only (a workflow_dispatch publish run skips the release arms)", () => {
-    for (const [jobId, job] of Object.entries(workflow.jobs)) {
-      assert.match(String(job.if ?? ""), /github\.event_name == 'push'/, `job ${jobId} must self-skip off the push event`);
+  it("runs the push arms on push only, and the dispatch arm on repository_dispatch only (AzDO #3249)", () => {
+    for (const jobId of ["release-pr", "tag-release"]) {
+      const jobIf = String(workflow.jobs[jobId].if ?? "");
+      assert.match(jobIf, /github\.event_name == 'push'/, `job ${jobId} must self-skip off the push event`);
+      assert.ok(!jobIf.includes("repository_dispatch"), `job ${jobId} must never ride the dispatch event`);
     }
+    const dispatchIf = String(workflow.jobs["dispatch-release"]?.if ?? "");
+    assert.match(
+      dispatchIf,
+      /github\.event_name == 'repository_dispatch'/,
+      "the dispatch arm must self-skip off every event but repository_dispatch",
+    );
+    assert.ok(!dispatchIf.includes("'push'"), "the dispatch arm must never ride the push event");
   });
 
   it("checks out the kit itself at the caller-pinned sha (never the caller's tree)", () => {
@@ -141,7 +150,13 @@ describe("the release workflow (the reusable App-bot release flow)", () => {
       assert.ok(plan, `job ${jobId} has no plan step`);
       assert.match(plan.run, /--title "\$COMMIT_TITLE"/, `job ${jobId}: the title travels through env`);
       assert.match(plan.run, /--output "\$\{GITHUB_OUTPUT\}"/, `job ${jobId}: the plan lands in GITHUB_OUTPUT`);
-      assert.equal(plan.env.COMMIT_TITLE, "${{ github.event.head_commit.message }}", `job ${jobId}: the commit title arrives via the step's env`);
+      // The push arms read the pushed commit's subject; the dispatch arm
+      // reads the dispatch payload's free-text title (a dispatch is never a
+      // release commit - its title only feeds the plan's non-release parse).
+      const expectedTitle = jobId === "dispatch-release"
+        ? "${{ github.event.client_payload.commit-title }}"
+        : "${{ github.event.head_commit.message }}";
+      assert.equal(plan.env.COMMIT_TITLE, expectedTitle, `job ${jobId}: the commit title arrives via the step's env`);
       const gated = job.steps.filter((step) => typeof step.if === "string" && step.if.includes("steps.plan.outputs.is-release"));
       assert.ok(gated.length >= 2, `job ${jobId}: the token mint and the action step must be gated on the plan`);
     }
@@ -224,6 +239,47 @@ describe("the release workflow (the reusable App-bot release flow)", () => {
     // and the parser's OFF contract (proven in tests/release-commit-signing
     // .test.mjs: unset, empty, 0/false all answer null) keeps the pipeline
     // byte-identical to the unsigned default.
+  });
+
+  it("carries the dispatch arm under the release-custody environment, and no other job declares one (AzDO #3249)", () => {
+    // The #269 custody pattern on the post-Dependabot-merge path: the App
+    // credentials resolve from the release-custody environment's secrets
+    // (an environment secret shadows the repository-level pair inside the
+    // job that declares the environment). GitHub's reusable-workflow
+    // contract puts the environment on the job in the reusable workflow -
+    // a caller's call job cannot declare one - so this declaration IS the
+    // dispatch path's custody gate. The push arms keep the callers'
+    // existing repository-level pair: environment custody is
+    // dispatch-path-only, never a push-path behavior change.
+    const dispatch = workflow.jobs["dispatch-release"];
+    assert.ok(dispatch, "the dispatch arm is missing");
+    assert.equal(dispatch.environment, "release-custody", "the dispatch arm must declare the release-custody environment");
+    for (const jobId of ["release-pr", "tag-release"]) {
+      assert.equal(workflow.jobs[jobId].environment, undefined, `job ${jobId} must not declare an environment`);
+    }
+  });
+
+  it("the dispatch arm reuses the release-PR refresh verbatim and never carries the signing surface", () => {
+    const dispatch = workflow.jobs["dispatch-release"];
+    assert.ok(dispatch, "the dispatch arm is missing");
+    const prStep = dispatch.steps.find((step) => typeof step.run === "string" && step.run.includes("release-pr.mjs"));
+    assert.ok(prStep, "the dispatch arm has no release-pr step");
+    for (const fragment of [
+      '--repo "$RELEASE_REPO"',
+      '--title "$COMMIT_TITLE"',
+      '--tag-prefix "$TAG_PREFIX"',
+      '--branch-prefix "$BRANCH_PREFIX"',
+      '--base-branch "$BASE_BRANCH"',
+      '--date "$(date -u +%F)"',
+    ]) {
+      assert.ok(prStep.run.includes(fragment), `the dispatch arm's release-pr step is missing ${fragment}`);
+    }
+    // The automerge plane is unsigned by contract: the opt-in signing trio
+    // and its private key stay a push-arm surface.
+    const arm = JSON.stringify(dispatch);
+    for (const name of ["RELEASE_COMMIT_SIGNING", "RELEASE_SSH_SIGNING_KEY", "RELEASE_SIGNING_NAME", "RELEASE_SIGNING_EMAIL"]) {
+      assert.equal(arm.includes(name), false, `the dispatch arm must not carry ${name}`);
+    }
   });
 
   it("is a consumable workflow, not a branch-protection required check", () => {
